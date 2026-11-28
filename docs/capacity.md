@@ -128,21 +128,15 @@ or a second remote-control service.
 
 ## Explicit live quota
 
-### Linked collector build prerequisite
+### Collector package prerequisite
 
-The live helper imports the local `@juanbenjumea/pi-provider-usage-fetcher` package
-through its exports, which resolve to compiled `dist/` JavaScript, not the
-TypeScript sources. On a fresh checkout, or after applying collector source
-changes, build that package before opting into live reads:
+The live helper imports `@juanbenjumea/pi-provider-usage-fetcher`, whose exports
+resolve to compiled `dist/` JavaScript, not TypeScript sources. `npm ci`
+installs it from npm, so a fresh checkout needs no build step.
 
-```sh
-# Use the dotfiles checkout linked by agentq's file: dependency.
-# Requires the existing workspace dependencies; does not query providers.
-npm --prefix /path/to/dotfiles/pi/packages/opencode-go-usage run build
-```
-
-Preserve agentq's repository-relative local package link, or deliberately
-reconfigure it for the new layout. Missing `dist/` makes live observations
+To run against an unpublished fetcher change, override the dependency with a
+local `file:` link or `npm link` and rebuild that checkout (`npm run build`
+there) before opting into live reads. Missing `dist/` makes live observations
 unknown; stale `dist/` can run old collector behavior, including old response
 limits. Source-only fixture tests do not verify these compiled exports. Applying
 a patch or running the collector's source tests does not rebuild them.
