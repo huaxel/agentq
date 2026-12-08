@@ -44,6 +44,7 @@ function layerOf(rel) {
   if (rel.startsWith('src/interfaces/mcp/')) return 'interface:mcp';
   if (rel.startsWith('src/lib/')) return 'lib';
   if (rel.startsWith('src/roi-tracker/')) return 'roi';
+  if (rel.startsWith('src/knowledge/')) return 'knowledge';
   return 'unknown';
 }
 
@@ -63,7 +64,8 @@ const ALLOWED = {
   'interface:cli': ['interface:cli', 'core', 'lib', 'queue', 'runners'],
   'interface:http': ['interface:http', 'core', 'lib', 'queue', 'runners'],
   'interface:mcp': ['interface:mcp', 'core', 'lib', 'queue', 'runners'],
-  bin: ['bin', 'core', 'lib', 'queue', 'runners', 'interface:cli', 'interface:http', 'interface:mcp'],
+  knowledge: ['knowledge'],
+  bin: ['knowledge', 'bin', 'core', 'lib', 'queue', 'runners', 'interface:cli', 'interface:http', 'interface:mcp'],
   roi: ['roi', 'lib'],
 };
 
@@ -144,7 +146,7 @@ function requiresOf({ abs, rel: name }) {
 const allRequires = files.flatMap(requiresOf);
 
 test('the layered source tree exists and is scanned', () => {
-  const layers = ['src/core', 'src/lib', 'src/queue', 'src/runners', 'src/interfaces/cli', 'src/interfaces/http', 'src/interfaces/mcp', 'src/roi-tracker', 'bin'];
+  const layers = ['src/core', 'src/lib', 'src/queue', 'src/runners', 'src/interfaces/cli', 'src/interfaces/http', 'src/interfaces/mcp', 'src/roi-tracker', 'src/knowledge', 'bin'];
   for (const layer of layers) {
     assert.ok(fs.existsSync(path.join(ROOT, layer)), `missing layer directory: ${layer}`);
   }

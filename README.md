@@ -158,6 +158,8 @@ packages; development installs Biome, TypeScript, and a pinned `pi` CLI.
 - [ROI tracker and data collection](docs/roi-tracker.md)
 - [agentq, orchestrator, and Jules](docs/agentq.md)
 - [Data pipeline design and source caveats](docs/data-pipeline.md)
+- [Knowledge factory: store, CLI, and gate](docs/knowledge-factory.md)
+- [Knowledge factory design rationale](docs/knowledge-factories-design.md)
 - [Model tier policy](.agents/skills/agentq/references/MODEL-TIERS.md)
 
 ## Architecture

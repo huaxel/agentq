@@ -1,0 +1,38 @@
+{
+  "artifact": "make-revenue-report",
+  "cases": [
+    {
+      "id": "routine-annualisation",
+      "origin": "real_run",
+      "difficulty": "routine",
+      "command": "node evals/bin/check-identity.js fixtures/revenue-ok.json",
+      "runs": 3,
+      "contains": ["OK"]
+    },
+    {
+      "id": "emea-discriminator-applied",
+      "origin": "correction",
+      "difficulty": "hard",
+      "command": "node evals/bin/check-identity.js fixtures/revenue-emea.json --override emea",
+      "runs": 2,
+      "contains": ["OVERRIDE APPLIED", "OK"]
+    },
+    {
+      "id": "emea-discriminator-missed",
+      "origin": "correction",
+      "difficulty": "adversarial",
+      "command": "node evals/bin/check-identity.js fixtures/revenue-emea.json",
+      "expect_exit": 1,
+      "contains": ["MISMATCH"],
+      "not_contains": ["OK"]
+    },
+    {
+      "id": "schema-drift-halts",
+      "origin": "adversarial",
+      "difficulty": "adversarial",
+      "command": "node evals/bin/check-columns.js fixtures/schema-missing-column.json",
+      "expect_exit": 1,
+      "contains": ["MISSING_COLUMN mrr"]
+    }
+  ]
+}

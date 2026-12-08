@@ -30,3 +30,6 @@ docs/roi-dashboard.html
 # Throwaway test files
 jules_test.txt
 tokscale-export-*.json
+
+# Derived knowledge index (rebuild with: node bin/kf.js index)
+knowledge/index.json

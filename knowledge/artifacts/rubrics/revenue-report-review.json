@@ -1,0 +1,27 @@
+{
+  "id": "revenue-report-review",
+  "owner": "finance-ops",
+  "applies_to": ["make-revenue-report"],
+  "checks": [
+    {
+      "what": "Report total equals the ledger total within 0.5 percent",
+      "failure_example": "Report said 4.21M, ledger said 4.24M, and the reconciliation line was blank",
+      "severity": "blocking"
+    },
+    {
+      "what": "Every EMEA customer used the 13-period basis",
+      "failure_example": "Three EMEA accounts were annualised at 12x and understated the region by 7 percent",
+      "severity": "blocking"
+    },
+    {
+      "what": "Internal test accounts are excluded from reported revenue",
+      "failure_example": "A demo tenant appeared in the enterprise total",
+      "severity": "blocking"
+    },
+    {
+      "what": "Header uses the current document standard",
+      "failure_example": "Report used the retired header from before the 2026 rebrand",
+      "severity": "advisory"
+    }
+  ]
+}

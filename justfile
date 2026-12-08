@@ -22,6 +22,14 @@ test:
 build:
     npm run build
 
+# Schema + frozen-case gate for the knowledge store (part of check).
+knowledge:
+    npm run knowledge:check
+
+# Scheduled reporting: staleness, contradictions, dead knowledge.
+knowledge-report:
+    npm run knowledge:report
+
 install:
     npm ci
 

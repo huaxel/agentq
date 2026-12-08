@@ -1,0 +1,11 @@
+{
+  "id": "bigquery-revenue-table",
+  "owner": "data-platform",
+  "target": "bigquery.billing.revenue_daily",
+  "access_method": "bigquery client, project billing-prod, dataset billing",
+  "auth_ref": "mcp:bigquery-prod",
+  "semantics": "One row per customer per day. mrr is in USD cents before 2026-09 and in USD after; the column was renamed from monthly_revenue to mrr and the old name returns nulls instead of erroring. as_of is the load date, not the business date.",
+  "retrieved_at": "2026-11-18",
+  "ttl_days": 7,
+  "observed_schema_hash": "sha256:2f8c1a"
+}

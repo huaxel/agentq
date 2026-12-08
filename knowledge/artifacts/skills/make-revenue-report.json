@@ -1,0 +1,60 @@
+{
+  "id": "make-revenue-report",
+  "version": 3,
+  "owner": "finance-ops",
+  "trigger": "A request for the recurring monthly revenue or ARR report",
+  "does_not_apply": [
+    "Ad-hoc revenue questions about a single customer",
+    "Forecast or projection requests",
+    "Anything needing a fiscal quarter view for a non-EMEA entity"
+  ],
+  "preconditions": ["Ledger read access is provisioned", "Report template is checked out at the pinned version"],
+  "oracle": "expert",
+  "definition_of_done": "Report total reconciles to the ledger within 0.5 percent and passes rubric revenue-report-review",
+  "stop_conditions": [
+    "Ledger total differs from report total by more than 0.5 percent",
+    "A required column is missing from the revenue table schema",
+    "The customer region field is empty for more than 1 percent of rows"
+  ],
+  "escalation": {
+    "who": "finance-ops on-call",
+    "how": "post the run id in #finance-ops with the failing check"
+  },
+  "depends_on": ["fetch-bigquery-revenue", "arr-definition", "emea-arr-override", "revenue-report-review"],
+  "steps": [
+    {
+      "action": "Fetch the revenue table using skill fetch-bigquery-revenue and record the as_of date",
+      "verify": "Row count is non-zero and as_of is the current reporting date"
+    },
+    {
+      "action": "Annualise monthly recurring revenue using arr-definition, applying emea-arr-override where its scope matches",
+      "verify": "Annualised total equals the reported ARR within rounding"
+    },
+    {
+      "action": "Render the report against revenue-report-review and run the blocking checks",
+      "verify": "All blocking rubric checks pass, and each one names the value it inspected"
+    }
+  ],
+  "discriminators": [
+    {
+      "branch": "Customer region is EMEA",
+      "signal": "region field equals EMEA",
+      "rationale": "EMEA reports on a 13-period fiscal year, so the standard 12-month annualisation understates revenue there"
+    },
+    {
+      "branch": "Customer is an internal test account",
+      "signal": "account_type equals internal",
+      "rationale": "Test accounts are excluded from reported revenue but are not deleted from the ledger"
+    }
+  ],
+  "inputs": [
+    { "source": "bigquery.billing.revenue_daily", "kind": "live", "ttl_days": 1 }
+  ],
+  "provenance": {
+    "derived_from": ["run-2026-11-02-441", "correction-2026-10-28-17"],
+    "verified_at": "2026-11-01",
+    "verified_by": "curator"
+  },
+  "coverage": { "runs_observed": 14, "last_failure": "2026-10-28" },
+  "compensates_for": null
+}

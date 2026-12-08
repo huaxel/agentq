@@ -1,0 +1,13 @@
+{
+  "artifact": "fetch-bigquery-revenue",
+  "cases": [
+    {
+      "id": "required-columns-present",
+      "origin": "real_run",
+      "difficulty": "routine",
+      "command": "node evals/bin/check-columns.js fixtures/schema-ok.json",
+      "runs": 3,
+      "contains": ["OK"]
+    }
+  ]
+}

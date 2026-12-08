@@ -1,0 +1,41 @@
+{
+  "id": "fetch-bigquery-revenue",
+  "version": 5,
+  "owner": "data-platform",
+  "trigger": "Any task that needs the revenue table from BigQuery",
+  "does_not_apply": [
+    "Historical backfills older than the retention window",
+    "Anything needing per-transaction detail rather than daily aggregates"
+  ],
+  "oracle": "deterministic",
+  "definition_of_done": "Query returns a non-empty result whose columns are a superset of the required column list",
+  "stop_conditions": [
+    "A column referenced by the query is absent from the table schema",
+    "The table's last load timestamp is older than one day"
+  ],
+  "escalation": { "who": "data-platform on-call", "how": "open a #data-platform thread with the failing query" },
+  "depends_on": ["bigquery-revenue-table"],
+  "steps": [
+    {
+      "action": "Read bigquery-revenue-table for the current project, dataset, and known schema traps",
+      "verify": "Pointer retrieved_at is newer than its ttl_days"
+    },
+    {
+      "action": "Run the aggregate query for the requested date range",
+      "verify": "Returned columns include customer_id, region, mrr, as_of"
+    }
+  ],
+  "discriminators": [
+    {
+      "branch": "Query needs revenue after the 2026-09 migration",
+      "signal": "requested date is after 2026-09-01",
+      "rationale": "The revenue column was renamed in the migration, and the old name returns nulls rather than an error"
+    }
+  ],
+  "inputs": [
+    { "source": "bigquery.billing.revenue_daily", "kind": "live", "ttl_days": 1 }
+  ],
+  "verified_at": "2026-11-09",
+  "coverage": { "runs_observed": 61, "last_failure": "2026-11-02" },
+  "compensates_for": null
+}

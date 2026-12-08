@@ -1,0 +1,9 @@
+{
+  "id": "emea-arr-override",
+  "owner": "finance-emea",
+  "scope": "team",
+  "overrides": ["arr-definition"],
+  "reason": "EMEA entities report on a 13-period fiscal year, so the enterprise 12-month annualisation understates their recurring revenue by roughly one period. Finance EMEA approved the 13-period basis in 2026-Q2.",
+  "authorized_by": "finance-emea-controller",
+  "valid_from": "2026-04-01"
+}

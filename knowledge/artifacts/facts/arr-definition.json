@@ -1,0 +1,15 @@
+{
+  "id": "arr-definition",
+  "owner": "finance",
+  "key": "arr-definition",
+  "scope": "enterprise",
+  "statement": "ARR is annualised recurring revenue: monthly recurring revenue multiplied by twelve, excluding one-off usage and internal test accounts.",
+  "valid_from": "2026-01-01",
+  "recorded_at": "2026-10-14",
+  "source_refs": [
+    "doc:finance-policy-v4"
+  ],
+  "confidence": "high",
+  "supersedes": null,
+  "tombstoned": false
+}
