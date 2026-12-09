@@ -398,3 +398,180 @@ test('walkSessionDir collects more entries than the argument-spread limit allows
   }
   assert.equal(walkSessionDir(root, {}).length, perFile * files);
 });
+
+// --- Transcript copy accounting (plan 032) ---------------------------------
+
+// One numbered assistant turn: distinct tokens and cost per turn, so a single
+// dropped or duplicated turn changes every asserted total.
+function turnLine(date, n) {
+  return JSON.stringify({
+    type: 'message',
+    timestamp: `${date}T12:00:00.000Z`,
+    message: {
+      role: 'assistant',
+      provider: 'umans',
+      model: 'test-model',
+      usage: { cost: { total: n }, input: n * 100, output: n * 10, cacheRead: 0, cacheWrite: 0 },
+    },
+  });
+}
+
+function sessionHeader(id, date = '2026-06-28') {
+  return JSON.stringify({ type: 'session', version: 3, id, timestamp: `${date}T12:00:00.000Z` });
+}
+
+// Temp session store. Cleanup is registered on the test context so it runs even
+// when an assertion fails part way through.
+function storeDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-copies-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// Write a session file and pin its mtime inside the scan window, so mtime
+// pruning never decides the outcome of an accounting assertion.
+function writeSession(file, lines, mtime = '2026-06-28T12:00:00Z') {
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  fs.utimesSync(file, new Date(mtime), new Date(mtime));
+}
+
+test('scanPiSessions counts every assistant turn in one transcript', t => {
+  const dir = storeDir(t);
+  writeSession(path.join(dir, 'multi.jsonl'), [
+    sessionHeader('session-multi'),
+    turnLine('2026-06-28', 1),
+    turnLine('2026-06-28', 2),
+    turnLine('2026-06-28', 3),
+  ]);
+
+  const result = scanPiSessions('20260628', { umans: 'umans' }, { sessionDirs: [dir] });
+
+  // Accounting grain is the assistant message: three turns, not one.
+  assert.equal(result.totalEntries, 3);
+  assert.deepEqual(result.perPath, { umans: 6 });
+  assert.equal(result.totalCost, 6);
+  assert.equal(result.providerRecords.length, 1);
+  assert.deepEqual(result.providerRecords[0], {
+    date: '2026-06-28',
+    model: 'test-model',
+    provider: 'umans',
+    normalizedProvider: 'umans',
+    pathId: 'umans',
+    inputTokens: 600,
+    outputTokens: 60,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    tokens: 660,
+    cost: 6,
+  });
+  assert.equal(result.perProvider.umans.totalTokens, 660);
+});
+
+test('scanPiSessions keeps every turn of the first store and drops a diverged copy', t => {
+  const ssot = storeDir(t);
+  const subset = storeDir(t);
+  writeSession(path.join(ssot, 'shared.jsonl'), [
+    sessionHeader('session-shared'),
+    turnLine('2026-06-28', 1),
+    turnLine('2026-06-28', 2),
+  ]);
+  // The same intrinsic session with diverged values: last-write-wins would
+  // count the copy's single turn, a merge would count four entries or add 3+9.
+  writeSession(path.join(subset, 'shared.jsonl'), [
+    sessionHeader('session-shared'),
+    turnLine('2026-06-28', 9),
+  ]);
+
+  const result = scanPiSessions('20260628', { umans: 'umans' }, { sessionDirs: [ssot, subset] });
+
+  assert.equal(result.totalEntries, 2);
+  assert.deepEqual(result.perPath, { umans: 3 });
+  assert.equal(result.providerRecords[0].tokens, 330);
+  assert.equal(result.providerRecords[0].inputTokens, 300);
+});
+
+test('scanPiSessions drops transcript copies inside one store, nested dirs included', t => {
+  const dir = storeDir(t);
+  const nested = path.join(dir, 'archive');
+  fs.mkdirSync(nested);
+  const lines = [
+    sessionHeader('session-twin'),
+    turnLine('2026-06-28', 1),
+    turnLine('2026-06-28', 2),
+    turnLine('2026-06-28', 3),
+  ];
+  writeSession(path.join(dir, 'original.jsonl'), lines);
+  writeSession(path.join(dir, 'copy.jsonl'), lines);
+  writeSession(path.join(nested, 'older-copy.jsonl'), lines);
+
+  const result = scanPiSessions('20260628', { umans: 'umans' }, { sessionDirs: [dir] });
+
+  // Whichever copy wins, one copy counts: three turns, never nine.
+  assert.equal(result.totalEntries, 3);
+  assert.deepEqual(result.perPath, { umans: 6 });
+  assert.equal(result.totalCost, 6);
+  assert.equal(result.providerRecords.length, 1);
+  assert.equal(result.providerRecords[0].tokens, 660);
+});
+
+test('scanPiSessions keeps a qualifying later turn when the first turn predates the cutoff', t => {
+  const dir = storeDir(t);
+  const later = storeDir(t);
+  writeSession(path.join(dir, 'spanning.jsonl'), [
+    sessionHeader('session-spanning'),
+    turnLine('2026-05-01', 5),
+    turnLine('2026-06-28', 2),
+  ]);
+  // A copy whose only turn is inside the window must still be dropped: the copy
+  // decision happens before date filtering.
+  writeSession(path.join(later, 'spanning-copy.jsonl'), [
+    sessionHeader('session-spanning'),
+    turnLine('2026-06-28', 7),
+  ]);
+
+  const result = scanPiSessions('20260628', { umans: 'umans' }, { sessionDirs: [dir, later] });
+
+  assert.equal(result.totalEntries, 1);
+  assert.deepEqual(result.perPath, { umans: 2 });
+  assert.equal(result.providerRecords[0].date, '2026-06-28');
+  assert.equal(result.providerRecords[0].tokens, 220);
+});
+
+test('scanPiSessions keeps every turn of a headerless transcript and dedupes its basename copies', t => {
+  // No session header: identity stays the basename, as before.
+  const ssot = storeDir(t);
+  const subset = storeDir(t);
+  writeSession(path.join(ssot, 'legacy.jsonl'), [turnLine('2026-06-28', 1), turnLine('2026-06-28', 2)]);
+  writeSession(path.join(subset, 'legacy.jsonl'), [turnLine('2026-06-28', 8)]);
+
+  const result = scanPiSessions('20260628', { umans: 'umans' }, { sessionDirs: [ssot, subset] });
+
+  assert.equal(result.totalEntries, 2);
+  assert.deepEqual(result.perPath, { umans: 3 });
+  assert.equal(result.providerRecords[0].tokens, 330);
+});
+
+test('a consumer failure on a session batch is not swallowed as a file error', t => {
+  const dir = storeDir(t);
+  writeSession(path.join(dir, 'a.jsonl'), [sessionHeader('session-consumer'), turnLine('2026-06-28', 1)]);
+  writeSession(path.join(dir, 'b.jsonl'), [sessionHeader('session-consumer-2'), turnLine('2026-06-28', 1)]);
+
+  // The scanner claims a session identity with Set.add. A failure there is a
+  // consumer bug: it has to surface, not be mistaken for an unreadable file and
+  // skipped, which would return a result that silently drops the transcript.
+  const realAdd = Set.prototype.add;
+  Set.prototype.add = function add(value) {
+    if (typeof value === 'string' && value.startsWith('session-consumer')) {
+      throw new Error(`consumer bug: ${value}`);
+    }
+    return realAdd.call(this, value);
+  };
+  try {
+    assert.throws(
+      () => scanPiSessions('20260628', { umans: 'umans' }, { sessionDirs: [dir] }),
+      /consumer bug: session-consumer/,
+    );
+  } finally {
+    Set.prototype.add = realAdd;
+  }
+});

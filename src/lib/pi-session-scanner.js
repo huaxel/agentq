@@ -209,26 +209,25 @@ function parseSessionFile(filePath) {
 }
 
 /**
- * Walk a session directory recursively, parsing all .jsonl files.
- * Returns an array of all parsed usage entries across all sessions.
+ * Walk a session directory recursively, handing each successfully parsed file's
+ * entries to `onFile` one file at a time.
  *
- * Entries are appended into one collector that is threaded through the
- * recursion. Nothing is spread into a push(): a store with hundreds of
- * thousands of entries would otherwise exceed V8's argument limit and throw
- * RangeError instead of returning results.
+ * This is the internal traversal shared by the flat walker and the scanner. The
+ * file boundary is what separates the turns of one transcript from copies of
+ * that transcript in another file, so it must reach the scanner instead of
+ * being flattened away before it can decide which copy counts.
  *
- * The returned array holds every parsed entry, so its memory is proportional to
- * the store's entry count — the output array is not free, and a caller that
- * keeps the result keeps all of it.
+ * A file that cannot be read or parsed contributes nothing (never a partial
+ * result). `onFile` deliberately runs outside that guard: an exception raised
+ * by the consumer is a bug in the consumer, not a corrupt file, and swallowing
+ * it here would hide it behind the scanner's silent skip.
  */
-function walkSessionDir(sessionDir, opts = {}) {
-  const allEntries = [];
-  if (!fs.existsSync(sessionDir)) return allEntries;
-  collectSessionDir(sessionDir, opts, allEntries);
-  return allEntries;
+function forEachParsedFile(sessionDir, opts, onFile) {
+  if (!fs.existsSync(sessionDir)) return;
+  visitSessionDir(sessionDir, opts, onFile);
 }
 
-function collectSessionDir(sessionDir, opts, out) {
+function visitSessionDir(sessionDir, opts, onFile) {
   const sinceTime = opts.sinceTime;
   // Bind-mounted copies of the OTHER known session stores (e.g. tokscale's
   // view gets the dotfiles store bind-mounted into ~/.pi/agent/sessions/from-*)
@@ -248,19 +247,46 @@ function collectSessionDir(sessionDir, opts, out) {
       }
       // Directory mtimes are cheap but not reliable for pruning nested files, so
       // recurse and let file-level mtimes decide what needs parsing.
-      collectSessionDir(fullPath, opts, out);
+      visitSessionDir(fullPath, opts, onFile);
     } else if (item.isFile() && item.name.endsWith('.jsonl')) {
+      let entries;
       try {
         // Use a conservative mtime cutoff to avoid parsing gigabytes of stale
         // history; filterSince() still applies the exact inclusive date bound.
         if (sinceTime != null && fs.statSync(fullPath).mtimeMs < sinceTime) continue;
-        const entries = parseSessionFile(fullPath);
-        for (const entry of entries) out.push(entry);
-      } catch (e) {
-        // Skip corrupt files
+        entries = parseSessionFile(fullPath);
+      } catch {
+        // Skip corrupt or unreadable files. parseSessionFile throws instead of
+        // returning what it parsed before the failure, so a skipped file never
+        // contributes a partial result.
+        entries = null;
       }
+      // Outside the guard above: a consumer exception must surface as itself.
+      if (entries && entries.length) onFile(entries);
     }
   }
+}
+
+/**
+ * Walk a session directory recursively, parsing all .jsonl files.
+ * Returns an array of all parsed usage entries across all sessions.
+ *
+ * Entries are appended into one collector. Nothing is spread into a push(): a
+ * store with hundreds of thousands of entries would otherwise exceed V8's
+ * argument limit and throw RangeError instead of returning results.
+ *
+ * The returned array holds every parsed entry, so its memory is proportional to
+ * the store's entry count — the output array is not free, and a caller that
+ * keeps the result keeps all of it. This flat shape loses which file an entry
+ * came from, which is what attribution needs to tell turns from copies, so
+ * scanPiSessions walks through forEachParsedFile instead.
+ */
+function walkSessionDir(sessionDir, opts = {}) {
+  const allEntries = [];
+  forEachParsedFile(sessionDir, opts, entries => {
+    for (const entry of entries) allEntries.push(entry);
+  });
+  return allEntries;
 }
 
 /**
@@ -537,31 +563,38 @@ function scanPiSessions(since, providerPathMap = {}, opts = {}) {
   }
   let allEntries = [];
   const scanned = [];
-  // Dedup the same session id across stores (the SSoT store is listed first, so
-  // its copy wins; a redundant/bind-mounted subset store's copy of an identical
-  // session is dropped, avoiding ~2x double-count). Strips the sessionId tag so
-  // it never reaches aggregation.
+  // Dedup transcript COPIES, not turns. The accounting grain is the assistant
+  // message, so every turn in a transcript counts; the same transcript read
+  // twice (SSoT store plus a bind-mounted/duplicated subset store, or a copied
+  // file in the same store) must count once. The SSoT store is listed first, so
+  // the first file that contributes a session identity owns it: all of its
+  // entries are kept, and every later file holding that identity is dropped
+  // whole — never merged, so diverged copies cannot blend into the winner.
+  // Strips the sessionId tag so it never reaches aggregation.
   const seenSession = new Set();
   for (const d of uniqueDirs) {
-    const entries = walkSessionDir(d, { sinceTime: sincePruneStartMs(since), skipIdentity });
-    if (entries.length) {
-      // Always filter through the global set, including the first directory:
-      // a store can itself contain copied files with the same intrinsic session
-      // UUID. Entries without an intrinsic ID retain their legacy file-name ID.
-      const kept = [];
+    const kept = [];
+    forEachParsedFile(d, { sinceTime: sincePruneStartMs(since), skipIdentity }, entries => {
+      // Decide once per identity per file: a file's own entries are turns, not
+      // copies of one another, so the claimed-check happens for the whole batch
+      // before any entry is accepted. Entries without an intrinsic ID keep their
+      // legacy file-name ID.
+      const owned = new Set();
       for (const e of entries) {
         const id = e.sessionId;
-        if (id == null || !seenSession.has(id)) {
-          if (id != null) seenSession.add(id);
-          kept.push(e);
-        }
+        if (id != null && !seenSession.has(id)) owned.add(id);
       }
-      if (kept.length) {
-        // concat, NOT push(...entries) — spreading 200K+ entries blows the V8
-        // apply-argument limit (RangeError: Maximum call stack size exceeded).
-        allEntries = allEntries.concat(kept);
-        scanned.push(d);
+      for (const id of owned) seenSession.add(id);
+      for (const e of entries) {
+        const id = e.sessionId;
+        if (id == null || owned.has(id)) kept.push(e);
       }
+    });
+    if (kept.length) {
+      // concat, NOT push(...entries) — spreading 200K+ entries blows the V8
+      // apply-argument limit (RangeError: Maximum call stack size exceeded).
+      allEntries = allEntries.concat(kept);
+      scanned.push(d);
     }
   }
   // Drop the transient sessionId tag before downstream aggregation.
