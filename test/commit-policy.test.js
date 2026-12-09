@@ -317,23 +317,54 @@ test('runner: the author resolves task, then repo git config, then none', (t) =>
 });
 
 /**
- * A fake executor: records the environment the runner hands it and exits 0
- * without writing a result file.
+ * The only environment keys these assertions read. The fake executors below
+ * record exactly this list: dumping the whole inherited environment would
+ * copy every variable it carries, credentials included, into the temp dir.
  */
-function dumpingExecutor(root) {
+const COMMIT_POLICY_ENV_KEYS = [
+  'AGENTQ_COMMIT_MODE',
+  'GIT_AUTHOR_NAME',
+  'GIT_AUTHOR_EMAIL',
+  'GIT_COMMITTER_NAME',
+  'GIT_COMMITTER_EMAIL',
+];
+
+/**
+ * POSIX sh that prints `KEY=value` for a set key (empty included) and a bare
+ * `KEY` for an unset one, so the reader keeps "unset" and "set to empty" apart.
+ */
+const RECORD_ENV_SH = COMMIT_POLICY_ENV_KEYS.map((key) => (
+  `if [ "\${${key}+set}" = set ]; then printf '%s=%s\\n' '${key}' "\${${key}}"; `
+  + `else printf '%s\\n' '${key}'; fi`
+)).join('\n');
+
+/**
+ * A fake executor: drains stdin, records only COMMIT_POLICY_ENV_KEYS, and exits
+ * 0 without writing a result file.
+ */
+function recordingExecutor(root) {
   const dump = path.join(root, 'executor-env.txt');
   const executor = path.join(root, 'executor.sh');
-  fs.writeFileSync(executor, `#!/bin/sh\nenv | LC_ALL=C sort > ${JSON.stringify(dump)}\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    executor,
+    `#!/bin/sh\ncat > /dev/null\n{\n${RECORD_ENV_SH}\n} > ${JSON.stringify(dump)}\n`,
+    { mode: 0o755 },
+  );
   return { executor, dump };
 }
 
-function readEnvDump(dump) {
+/** What the recorder wrote: every key name in order, plus the ones that were set. */
+function readRecordedEnv(dump) {
+  const raw = fs.readFileSync(dump, 'utf8');
+  const keys = [];
   const env = {};
-  for (const line of fs.readFileSync(dump, 'utf8').split('\n')) {
+  for (const line of raw.split('\n')) {
+    if (!line) continue;
     const at = line.indexOf('=');
-    if (at > 0) env[line.slice(0, at)] = line.slice(at + 1);
+    keys.push(at === -1 ? line : line.slice(0, at));
+    if (at !== -1) env[line.slice(0, at)] = line.slice(at + 1);
   }
-  return env;
+  return { raw, keys, env };
 }
 
 async function runWithExecutor(t, sourceOptions, enqueueOptions) {
@@ -344,10 +375,12 @@ async function runWithExecutor(t, sourceOptions, enqueueOptions) {
   await source.enqueue({ repo, issue: '7', model: 'test/model', base: 'master', trusted: true, ...enqueueOptions });
   const job = await source.claimNext();
   assert.ok(job, 'a job was claimed');
-  const { executor, dump } = dumpingExecutor(root);
+  const { executor, dump } = recordingExecutor(root);
   const result = await executeJob(job, { executor, ...sourceOptions }, source);
   assert.equal(result.status, 'succeeded');
-  return { env: readEnvDump(dump), source, job };
+  const recorded = readRecordedEnv(dump);
+  assert.deepEqual(recorded.keys, COMMIT_POLICY_ENV_KEYS, 'the recorder wrote exactly the commit-policy keys');
+  return { ...recorded, source, job };
 }
 
 test('runner: the executor environment carries the commit mode and the task author', async (t) => {
@@ -369,10 +402,10 @@ test('runner: the repo git config supplies the author when the task has none', a
   const source = new SqliteSource(path.join(root, 'queue.sqlite'));
   await source.enqueue({ repo, issue: '7', model: 'test/model', base: 'master', trusted: true });
   const job = await source.claimNext();
-  const { executor, dump } = dumpingExecutor(root);
+  const { executor, dump } = recordingExecutor(root);
   const result = await executeJob(job, { executor }, source);
   assert.equal(result.status, 'succeeded');
-  const env = readEnvDump(dump);
+  const { env } = readRecordedEnv(dump);
   assert.equal(env.AGENTQ_COMMIT_MODE, 'agent');
   assert.equal(env.GIT_AUTHOR_EMAIL, 'bot@example.test');
 });
@@ -384,6 +417,31 @@ test('runner: no author anywhere leaves the repo identity alone, in none mode', 
   assert.equal(env.GIT_AUTHOR_EMAIL, undefined);
   assert.equal(env.GIT_COMMITTER_NAME, undefined);
   assert.equal(env.GIT_COMMITTER_EMAIL, undefined);
+});
+
+test('runner: the executor env recorder writes no inherited variable to disk', async (t) => {
+  // A synthetic canary stands in for the credentials a whole-environment dump
+  // would have copied into the test's temp dir.
+  const canaryName = 'AGENTQ_TEST_ENV_CANARY';
+  const canaryValue = `canary-${process.pid}-${Date.now()}`;
+  const previous = process.env[canaryName];
+  process.env[canaryName] = canaryValue;
+  t.after(() => {
+    if (previous === undefined) delete process.env[canaryName];
+    else process.env[canaryName] = previous;
+  });
+
+  // The runner hands the executor `{ ...process.env, ... }`, so the canary is
+  // really in the child's environment and only the recorder keeps it off disk.
+  const { env, keys, raw } = await runWithExecutor(t, {}, { noCommit: true });
+  assert.deepEqual(keys, COMMIT_POLICY_ENV_KEYS);
+  assert.deepEqual(Object.keys(env), ['AGENTQ_COMMIT_MODE']);
+  assert.equal(env.AGENTQ_COMMIT_MODE, 'none');
+  // An unset key is still recorded, as a bare name: a missing line would hide
+  // the difference between "unset" and "not recorded at all".
+  assert.equal(raw.split('\n').includes('GIT_AUTHOR_NAME'), true);
+  assert.equal(raw.includes(canaryName), false, 'the canary name reached the disk');
+  assert.equal(raw.includes(canaryValue), false, 'the canary value reached the disk');
 });
 
 // --- result file ---
@@ -616,17 +674,11 @@ test('a spec task runs end to end in none mode with the repo author', async (t) 
   assert.ok(job, 'the spec task is claimed');
   assert.deepEqual(job.execution_policy, { commit: 'none', author: null });
 
-  const seen = path.join(root, 'env.json');
-  const executor = path.join(root, 'executor.sh');
-  fs.writeFileSync(executor, `#!/bin/sh\ncat > /dev/null\nenv > ${JSON.stringify(seen)}\n`, { mode: 0o755 });
+  const { executor, dump } = recordingExecutor(root);
   const result = await executeJob(job, { executor }, source);
   assert.equal(result.status, 'succeeded');
-  const env = Object.fromEntries(
-    fs.readFileSync(seen, 'utf8').split('\n').filter(Boolean).map((line) => {
-      const at = line.indexOf('=');
-      return [line.slice(0, at), line.slice(at + 1)];
-    }),
-  );
+  const { env, keys } = readRecordedEnv(dump);
+  assert.deepEqual(keys, COMMIT_POLICY_ENV_KEYS);
   assert.equal(env.AGENTQ_COMMIT_MODE, 'none');
   assert.equal(env.GIT_AUTHOR_EMAIL, 'bot@example.test');
   const [stored] = source.status();
