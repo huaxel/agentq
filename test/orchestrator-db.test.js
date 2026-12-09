@@ -13,7 +13,7 @@ const { openDb, initSchema, createTask: createRawTask, claimNextTask, completeTa
   listDependencies, registerWorker, listWorkers, heartbeatWorker, renewTaskClaimLease,
   setRateLimit, getRateLimits, leaseResource, releaseLease,
   releaseLeasesForTask, getActiveLeases,
-  getUsageByTask, getTotalUsage, recoverExpiredTasks, migrateAgentqLog,
+  getUsageByTask, getTotalUsage, recoverExpiredTasks, hasExpiredTasks, migrateAgentqLog,
   claimTaskById, requeueTask, retryTask, recoverTask, resolveTaskId,
   approveTask, rejectTask, listPendingApprovals,
   blockingDependencies, listDispatchClaims,
@@ -1091,6 +1091,145 @@ test('recoverExpiredTasks releases rate-limit leases when recovering an expired 
     // Verify rate leases were released
     const leasesAfter = db.prepare('SELECT * FROM rate_leases WHERE task_id = ?').all(task.id);
     assert.equal(leasesAfter.length, 0, 'Rate leases must be released on recovery');
+  } finally { closeDb({ db }); }
+});
+
+// --- Lease authority: an issued lease decides staleness on its own ---
+//
+// A claim is made with a lease that covers the whole job (agentq workers claim
+// ~12.5 h), so a heartbeat older than maxAgeMinutes says nothing about a claim
+// whose lease is still in the future: the worker may be inside a long
+// synchronous step (setup runs via spawnSync) or offline between beats.
+// Re-pending such a row duplicates live work. Heartbeat staleness only decides
+// rows that carry no lease (legacy rows).
+
+/** ISO timestamp `minutes` from now (negative for the past). */
+function minutesFromNow(minutes) {
+  return new Date(Date.now() + minutes * 60_000).toISOString();
+}
+
+/** Put a task into a running claim with exactly the timestamps given. */
+function markRunning(db, task, fields) {
+  const columns = Object.keys(fields);
+  const assignments = ["status = 'running'", "claimed_by = 'worker-1'",
+    ...columns.map((column) => `${column} = ?`)].join(', ');
+  db.prepare(`UPDATE tasks SET ${assignments} WHERE id = ?`)
+    .run(...columns.map((column) => fields[column]), task.id);
+}
+
+test('a lease in the future keeps a claim with a stale heartbeat from being recovered', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'long job between beats' });
+    const leaseExpires = minutesFromNow(11 * 60);
+    const heartbeat = minutesFromNow(-120);
+    markRunning(db, task, {
+      lease_expires_at: leaseExpires,
+      last_heartbeat_at: heartbeat,
+      started_at: minutesFromNow(-180),
+    });
+
+    assert.equal(hasExpiredTasks(db, 60), false, 'a lease still in the future is not an expiry');
+
+    const result = recoverExpiredTasks(db, 60);
+    assert.equal(result.recovered, 0, 'the issued lease is authoritative, not the heartbeat age');
+    const updated = getTask(db, task.id);
+    assert.equal(updated.status, 'running');
+    assert.equal(updated.claimed_by, 'worker-1');
+    assert.equal(updated.lease_expires_at, leaseExpires);
+    assert.equal(updated.last_heartbeat_at, heartbeat);
+  } finally { closeDb({ db }); }
+});
+
+test('an expired lease is recovered even when its heartbeat is fresh', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'dead between beats' });
+    markRunning(db, task, {
+      lease_expires_at: minutesFromNow(-5),
+      last_heartbeat_at: minutesFromNow(-1),
+      started_at: minutesFromNow(-70),
+    });
+
+    assert.equal(hasExpiredTasks(db, 60), true);
+
+    const result = recoverExpiredTasks(db, 60);
+    assert.equal(result.recovered, 1, 'an expired lease is stale whatever the heartbeat says');
+    const updated = getTask(db, task.id);
+    assert.equal(updated.status, 'pending');
+    assert.equal(updated.claimed_by, null);
+    assert.equal(updated.lease_expires_at, null);
+  } finally { closeDb({ db }); }
+});
+
+test('rows without a lease are stale by COALESCE(heartbeat, started_at)', () => {
+  const { db } = makeDb();
+  try {
+    // Legacy claim that heartbeated but carries no lease.
+    const oldHeartbeat = createTask(db, { kind: 'prompt', prompt: 'legacy heartbeat' });
+    markRunning(db, oldHeartbeat, {
+      lease_expires_at: null,
+      last_heartbeat_at: minutesFromNow(-120),
+      started_at: minutesFromNow(-180),
+    });
+    // Legacy claim that never heartbeated: the start time is all it has.
+    const oldStart = createTask(db, { kind: 'prompt', prompt: 'legacy start' });
+    markRunning(db, oldStart, {
+      lease_expires_at: null,
+      last_heartbeat_at: null,
+      started_at: minutesFromNow(-120),
+    });
+    // Legacy claim with a fresh heartbeat is live, however old its start.
+    const fresh = createTask(db, { kind: 'prompt', prompt: 'legacy fresh' });
+    markRunning(db, fresh, {
+      lease_expires_at: null,
+      last_heartbeat_at: minutesFromNow(-5),
+      started_at: minutesFromNow(-180),
+    });
+    // A row with no lease, no heartbeat and no start is not evidence of a dead
+    // run: the comparison is NULL, so it is left alone exactly as before.
+    const neverStarted = createTask(db, { kind: 'prompt', prompt: 'legacy unknown' });
+    markRunning(db, neverStarted, {
+      lease_expires_at: null,
+      last_heartbeat_at: null,
+      started_at: null,
+    });
+
+    assert.equal(hasExpiredTasks(db, 60), true);
+
+    const result = recoverExpiredTasks(db, 60);
+    assert.equal(result.recovered, 2);
+    assert.equal(getTask(db, oldHeartbeat.id).status, 'pending');
+    assert.equal(getTask(db, oldStart.id).status, 'pending');
+    assert.equal(getTask(db, fresh.id).status, 'running');
+    assert.equal(getTask(db, neverStarted.id).status, 'running');
+  } finally { closeDb({ db }); }
+});
+
+test('hasExpiredTasks reports exactly what recovery would re-pend', () => {
+  const { db } = makeDb();
+  try {
+    const stale = createTask(db, { kind: 'prompt', prompt: 'expired lease' });
+    markRunning(db, stale, {
+      lease_expires_at: minutesFromNow(-1),
+      last_heartbeat_at: minutesFromNow(-1),
+      started_at: minutesFromNow(-240),
+    });
+    const live = createTask(db, { kind: 'prompt', prompt: 'live lease, quiet beat' });
+    markRunning(db, live, {
+      lease_expires_at: minutesFromNow(11 * 60),
+      last_heartbeat_at: minutesFromNow(-120),
+      started_at: minutesFromNow(-240),
+    });
+
+    assert.equal(hasExpiredTasks(db, 60), true);
+    assert.equal(recoverExpiredTasks(db, 60).recovered, 1);
+
+    // With only the live claim left, both agree there is nothing to recover:
+    // one shared predicate, not two that can drift.
+    assert.equal(hasExpiredTasks(db, 60), false);
+    assert.equal(getTask(db, stale.id).status, 'pending');
+    assert.equal(getTask(db, live.id).status, 'running');
   } finally { closeDb({ db }); }
 });
 

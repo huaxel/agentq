@@ -1487,6 +1487,31 @@ function listPendingApprovals(db, limit = 50) {
   `).all(limit);
 }
 
+/**
+ * The one definition of "this running row is stale", shared by
+ * recoverExpiredTasks (which re-pends such rows) and hasExpiredTasks (which
+ * only asks whether any exist), so the two can never drift apart.
+ *
+ * The issued lease is authoritative. A claim is made with a lease long enough
+ * to cover the whole job (agentq workers claim ~12.5 h) and heartbeats renew
+ * it, so while `lease_expires_at` is still in the future the run is live no
+ * matter how old `last_heartbeat_at` is: a worker inside a long synchronous
+ * step (setup runs through spawnSync) or between beats must not have its task
+ * re-pended and duplicated. A worker that dies is recovered when its last
+ * renewed lease expires — not after a missing heartbeat.
+ *
+ * Rows without a lease (claimed before leases existed) fall back to the
+ * liveness timestamps they do have: COALESCE(last_heartbeat_at, started_at)
+ * against the max-age cutoff. A row with neither (no lease, no heartbeat, no
+ * start) compares NULL and is therefore never stale, exactly as before.
+ *
+ * Binds two parameters, in order: now (ISO), cutoff (ISO).
+ */
+const STALE_RUNNING_CLAUSE = `(
+        (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+        OR (lease_expires_at IS NULL AND COALESCE(last_heartbeat_at, started_at) < ?)
+      )`;
+
 function recoverExpiredTasks(db, maxAgeMinutes = 60) {
   const now = nowIso();
   const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000).toISOString();
@@ -1494,16 +1519,13 @@ function recoverExpiredTasks(db, maxAgeMinutes = 60) {
   try {
     db.exec('BEGIN IMMEDIATE');
 
-    // Find running tasks whose lease has expired or whose heartbeat is stale
+    // Running tasks whose lease has expired, or — for legacy rows without a
+    // lease — whose heartbeat/start is older than the cutoff.
     const stale = db.prepare(`
       SELECT * FROM tasks
       WHERE status = 'running'
-        AND (
-          (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-          OR (last_heartbeat_at IS NOT NULL AND last_heartbeat_at < ?)
-          OR (lease_expires_at IS NULL AND started_at < ?)
-        )
-    `).all(now, cutoff, cutoff);
+        AND ${STALE_RUNNING_CLAUSE}
+    `).all(now, cutoff);
 
     if (!stale.length) {
       db.exec('COMMIT');
@@ -1562,12 +1584,8 @@ function hasExpiredTasks(db, maxAgeMinutes = 60) {
   const row = db.prepare(`
     SELECT COUNT(*) as count FROM tasks
     WHERE status = 'running'
-      AND (
-        (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-        OR (last_heartbeat_at IS NOT NULL AND last_heartbeat_at < ?)
-        OR (lease_expires_at IS NULL AND started_at < ?)
-      )
-  `).get(now, cutoff, cutoff);
+      AND ${STALE_RUNNING_CLAUSE}
+  `).get(now, cutoff);
   return row.count > 0;
 }
 

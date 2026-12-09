@@ -1145,6 +1145,17 @@ orchestrator server's job (`npm run orchestrator -- recover`), so a shared
 database never has one worker stealing another's task. Recovery does not reset
 the attempt counter; only an explicit `requeue` starts a fresh budget.
 
+Lease recovery follows the issued lease, not the heartbeat. A running claim is
+stale only when the lease it was issued — or last renewed by a heartbeat — has
+expired; a heartbeat older than the orchestrator's `--recovery-minutes` window
+(default 60) never re-pends a claim whose lease is still in the future. A worker
+that dies is therefore recovered when its last renewed lease runs out, up to the
+claim's lease length (about 12.5 h for `agentq` workers), so a long synchronous
+step or a lost beat cannot get a live task duplicated. Heartbeat staleness
+decides only rows without a lease
+(legacy claims), which fall back to `COALESCE(last_heartbeat_at, started_at)`
+against the cutoff.
+
 `task_events` records every claim, attempt, retry, completion, recovery,
 requeue and prune. `cancel` kills the executor's process tree and records the
 task as failed with a cancellation reason (the schema has no separate cancelled
@@ -1261,12 +1272,14 @@ A heartbeat renews exactly the claims it names:
 
 Each entry renews its own task lease and the rate-limit leases that task took,
 in one transaction, fenced by task id, worker and proof. `lease_minutes`
-defaults to 60 and is clamped to 24 h. A beat may name at most 32 claims; a
-longer batch is rejected whole (`400`), so `OrchestratorWorker` splits what it
-holds into successive beats of at most 32 and sends them independently — one
-lost beat is silent and does not stop the ones behind it, so the claims in
-those batches are still renewed. An entry without a proof is never sent: the
-server would reject the whole batch over it. A beat with no `claims` array is
+defaults to 60 and is clamped to 24 h. The renewed lease, not the beat, is what
+keeps a claim out of recovery (see Recovery and cancellation). A beat may name
+at most 32 claims; a longer batch is rejected whole (`400`), so
+`OrchestratorWorker` splits what it holds into successive beats of at most 32
+and sends them independently — one lost beat is silent and does not stop the
+ones behind it, so the claims in those batches are still renewed. An entry
+without a proof is never sent: the server would reject the whole batch over it.
+A beat with no `claims` array is
 worker presence only: it updates `last_seen` and extends no task lease. There
 is no fallback that renews by worker name — a claim whose worker went away must
 become recoverable even when another worker (or the same one, after a restart)
