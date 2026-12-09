@@ -29,6 +29,9 @@
 const fs = require('fs');
 const path = require('path');
 const { parseCcusageJson } = require('./ccusage-adapter.js');
+const { listUsageBundles, readUsageBundle } = require('./usage-bundle.js');
+const { preferProviderUsage } = require('./usage-coverage.js');
+const { tokensOf } = require('./usage-tokens.js');
 const { modelKey } = require('../lib/model-key.js');
 const { attributePath } = require('../lib/path-attribution.js');
 const { agentqHome, homeDataPath, homeLoad, loadRoiConfig } = require('../lib/home.js');
@@ -61,10 +64,6 @@ function typeToClass(type) {
   if (type === 'Wallet') return 'sub';
   if (type === 'Metered') return 'metered';
   return 'unknown';
-}
-
-function tokensOf(r) {
-  return (r.inputTokens || 0) + (r.outputTokens || 0) + (r.cacheReadTokens || 0) + (r.cacheWriteTokens || 0);
 }
 
 function pathName(config, pathId) {
@@ -152,40 +151,24 @@ function readDailySources(rawPaths, config, usageImportDir = null) {
     return key;
   }
 
-  function rowOf(r) {
-    return { date: r.date, model: r.model, key: usageKey(r.model), agent: r.agent || '', inputTokens: r.inputTokens || 0, outputTokens: r.outputTokens || 0, cacheWriteTokens: r.cacheWriteTokens || 0, cacheReadTokens: r.cacheReadTokens || 0, cost: r.cost || 0 };
+  function rowOf(r, key = usageKey(r.model)) {
+    return { date: r.date, model: r.model, key, agent: r.agent || '', inputTokens: r.inputTokens || 0, outputTokens: r.outputTokens || 0, cacheWriteTokens: r.cacheWriteTokens || 0, cacheReadTokens: r.cacheReadTokens || 0, cost: r.cost || 0 };
   }
 
-  function addRecord(r) {
-    const row = rowOf(r);
+  function add(row, { host = '', providerRecord, daily = true } = {}) {
     records.push(row);
-    return row;
-  }
-
-  function add(r) {
-    const row = addRecord(r);
-    rows.push(row);
-    return row;
-  }
-
-  function addPathRow(r, host = '') {
-    const key = usageKey(r.model);
-    const attr = r.pathId ? { pathId: r.pathId, source: `provider:${r.provider || r.normalizedProvider || ''}` } : attributePath(config, r.model, r.agent || '');
+    if (daily) rows.push(row);
+    const provider = providerRecord?.provider || '';
+    const attr = providerRecord?.pathId
+      ? { pathId: providerRecord.pathId, source: `provider:${provider || providerRecord.normalizedProvider || ''}` }
+      : attributePath(config, row.model, row.agent);
     pathRows.push({
       host,
-      date: r.date,
-      model: r.model,
-      key,
-      agent: r.agent || '',
-      provider: r.provider || '',
+      ...row,
+      provider,
       pathId: attr.pathId,
       pathSource: attr.source,
-      inputTokens: r.inputTokens || 0,
-      outputTokens: r.outputTokens || 0,
-      cacheWriteTokens: r.cacheWriteTokens || 0,
-      cacheReadTokens: r.cacheReadTokens || 0,
-      tokens: r.tokens || tokensOf(r),
-      cost: r.cost || 0,
+      tokens: providerRecord?.tokens || tokensOf(row),
     });
   }
 
@@ -197,69 +180,49 @@ function readDailySources(rawPaths, config, usageImportDir = null) {
       } catch (e) {
         throw new Error(`Could not read usage JSON at "${p}": ${e.message}`);
       }
-      for (const r of parseCcusageJson(json)) addPathRow(add(r));
+      for (const r of parseCcusageJson(json)) add(rowOf(r));
     }
   } else {
     const dir = usageImportDir || homeDataPath('usage-imports');
-    let files = [];
-    try { files = fs.readdirSync(dir).filter(f => f.endsWith('.json')); } catch { /* none */ }
-    for (const f of files) {
-      const d = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+    for (const f of listUsageBundles(dir)) {
+      const d = readUsageBundle(path.join(dir, f));
+      const host = d.hostname || f;
       const usageRecords = d.usageRecords || [];
       const providerRecords = d.providerUsageRecords || [];
       const usageCoverage = new Map();
       const providerCoverage = new Map();
+      const datedModels = new Set();
       const addCoverage = (map, r) => {
         if (!r.date) return;
-        const key = `${r.date}|${usageKey(r.model)}`;
+        const model = usageKey(r.model);
+        datedModels.add(model);
+        const key = `${r.date}|${model}`;
         const current = map.get(key) || { tokens: 0, cost: 0 };
-        current.tokens += (r.tokens || 0) || ((r.inputTokens || 0) + (r.outputTokens || 0) + (r.cacheReadTokens || 0) + (r.cacheWriteTokens || 0));
+        current.tokens += r.tokens || tokensOf(r);
         current.cost += r.cost || 0;
         map.set(key, current);
       };
       for (const r of usageRecords) addCoverage(usageCoverage, r);
       for (const r of providerRecords) if ((r.cost || 0) > 0) addCoverage(providerCoverage, r);
 
-      // Select one source per date/model. If provider records cover nearly all
-      // tokens, they replace ccusage rows; if they cover only a subset, the
-      // more complete ccusage rows win. This prevents both data loss and
-      // additive double counting in pathRows.
-      const authority = new Map();
-      for (const [key, usage] of usageCoverage) {
-        const provider = providerCoverage.get(key);
-        authority.set(key, provider && provider.cost > 0 && !(usage.tokens > 0 && provider.tokens < usage.tokens * 0.95 && usage.cost > 0) ? 'provider' : 'usage');
+      const providerAuthority = new Set();
+      for (const [key, provider] of providerCoverage) {
+        if (preferProviderUsage(usageCoverage.get(key), provider)) providerAuthority.add(key);
       }
-      for (const [key] of providerCoverage) if (!authority.has(key)) authority.set(key, 'provider');
 
       for (const r of usageRecords) {
         const row = rowOf(r);
         const key = `${row.date}|${row.key}`;
-        if (authority.get(key) !== 'provider') {
-          records.push(row);
-          rows.push(row);
-          addPathRow(row, d.hostname || f);
-        }
+        if (!providerAuthority.has(key)) add(row, { host });
       }
 
-      // Date-less aggregate records cannot coexist with dated rows for the
-      // same model in pathRows: that would export the aggregate plus its daily
-      // components. Keep them only as a fallback when no dated source exists.
-      const datedModels = new Set([...usageCoverage.keys(), ...providerCoverage.keys()].map(k => k.split('|').slice(1).join('|')));
+      // An aggregate-only provider row is a path-total fallback, never a daily row.
       for (const r of providerRecords) {
-        const key = `${r.date}|${usageKey(r.model)}`;
         const model = usageKey(r.model);
-        if (!r.date) {
-          if (datedModels.has(model)) continue;
-          addRecord({ ...r, agent: 'pi' });
-          addPathRow({ ...r, agent: 'pi' }, d.hostname || f);
-          continue;
-        }
-        if (authority.get(key) !== 'provider') continue;
-        const row = addRecord({ ...r, agent: 'pi' });
-        rows.push(row);
-        addPathRow({ ...r, agent: 'pi' }, d.hostname || f);
+        const daily = Boolean(r.date);
+        if (daily ? !providerAuthority.has(`${r.date}|${model}`) : datedModels.has(model)) continue;
+        add(rowOf({ ...r, agent: 'pi' }, model), { host, providerRecord: r, daily });
       }
-
     }
   }
 

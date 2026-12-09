@@ -5,7 +5,6 @@ const {
   collectTokscaleValueRun,
   collectTokscaleGraphValueRun,
   routeRecords,
-  providerRecordsFrom,
   pathIdForRecord,
   repriceZeroCost,
 } = require('../src/roi-tracker/collect/value-run-tokscale.js');
@@ -84,23 +83,15 @@ test('pathIdForRecord routes cursor client to the cursor path', () => {
   assert.equal(pathIdForRecord({ client: 'cursor', provider: 'desktop-app' }, config), 'cursor');
 });
 
-test('routeRecords splits provider-attributed records into per-path and per-agent totals', () => {
-  const { perAgent, perPath, unmapped, totalCost } = routeRecords(records, config);
+test('routeRecords uses the same path for bundle rows and totals', () => {
+  const { perAgent, perPath, unmapped, totalCost, providerRecords } = routeRecords(records, config);
   assert.deepEqual(perPath, { codex: 17, umans: 5, claudemax: 20, openrouter: 3 });
   assert.deepEqual(perAgent, { pi: 15, claude: 20, codex: 7, gemini: 3, someclient: 1 });
   assert.equal(totalCost, 46);
-  assert.equal(unmapped.length, 1);
-  assert.equal(unmapped[0].model, 'x');
-});
-
-test('providerRecordsFrom emits date-less records with pathId and token totals', () => {
-  const prs = providerRecordsFrom(records, config);
-  assert.equal(prs.length, records.length);
-  assert.equal(prs[0].pathId, 'codex');
-  assert.equal(prs[0].date, null); // tokscale JSON has no per-day dates
-  assert.equal(prs[0].tokens, 170); // 100+20+50
-  assert.equal(prs[2].pathId, 'claudemax');
-  assert.equal(prs[5].pathId, null); // unmapped stays null
+  assert.deepEqual(unmapped, [records[5]]);
+  assert.deepEqual(providerRecords.map(r => r.pathId), ['codex', 'umans', 'claudemax', 'codex', 'openrouter', null]);
+  assert.ok(providerRecords.every(r => r.date === null));
+  assert.equal(providerRecords[0].tokens, 170); // 100+20+50
 });
 
 test('collectTokscaleValueRun returns routed totals from an injected adapter', async () => {
@@ -148,8 +139,8 @@ test('collectTokscaleGraphValueRun routes dated per-day records into dated provi
   assert.equal(result.providerRecords[0].date, '2026-05-01');
   assert.equal(result.providerRecords[0].origin, 'tokscale');
   assert.equal(result.providerRecords[0].pathId, 'codex');
-  // models aggregate still present (shaped like usage.js, with days count).
   assert.equal(result.models['gpt-5-5'].cost, 10);
+  assert.deepEqual(result.models['gpt-5-5'].providers, ['openai-codex']);
 });
 
 test('collectTokscaleGraphValueRun reports unavailable without throwing', async () => {
@@ -160,13 +151,10 @@ test('collectTokscaleGraphValueRun reports unavailable without throwing', async 
   assert.ok(result.errors.some(e => /tokscale-graph/.test(e)));
 });
 
-test('providerRecordsFrom emits origin=tokscale and preserves date when present', () => {
-  const prs = providerRecordsFrom([{ ...records[0], date: '2026-05-09' }], config);
+test('routeRecords tags provider rows and preserves dates', () => {
+  const { providerRecords: prs } = routeRecords([{ ...records[0], date: '2026-05-09' }], config);
   assert.equal(prs[0].date, '2026-05-09');
   assert.equal(prs[0].origin, 'tokscale');
-  const undated = providerRecordsFrom([records[0]], config);
-  assert.equal(undated[0].date, null);
-  assert.equal(undated[0].origin, 'tokscale');
 });
 
 test('repriceZeroCost fills cost for zero-cost records with a priceOverride', () => {
@@ -200,4 +188,6 @@ test('collectTokscaleGraphValueRun reprices zero-cost records in dated mode', as
   assert.equal(result.providerRecords[0].cost, 6.6);
   assert.equal(result.providerRecords[0].date, '2026-05-09');
   assert.equal(result.perPath.firepass, 6.6);
+  assert.equal(result.models['kimi-k2-6'].cost, 6.6);
+  assert.equal(result.totalCost, 6.6);
 });

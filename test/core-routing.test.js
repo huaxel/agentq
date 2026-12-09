@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 const { ORDER, TIER_FLOORS, intelligenceText, rank, recommend } = require('../src/core/routing.js');
+const { TRACK_RECORD_MIN_LOWER, TRACK_RECORD_MIN_N } = require('../src/core/track-record.js');
 
 const SOON = '2026-11-08T13:00:00Z';
 const LATER = '2026-11-09T13:00:00Z';
@@ -183,7 +184,11 @@ test('recommend returns a shortlist plus the default, or null with the rejection
   assert.deepEqual(picked.options.map((option) => option.id), ['best', 'second']);
   assert.ok(picked.options.every((option) => option.roles.length >= 1));
   assert.deepEqual(picked.rejected, []);
-  assert.deepEqual(picked.policy, { floor: TIER_FLOORS.medium, order: ORDER });
+  assert.deepEqual(picked.policy, {
+    floor: TIER_FLOORS.medium,
+    order: ORDER,
+    trackRecord: { minReviews: TRACK_RECORD_MIN_N, minLowerBound: TRACK_RECORD_MIN_LOWER },
+  });
 
   const none = recommend({ catalog: [entry('dumb', { intelligence: 1 })], capacity, tier: 'big' });
   assert.equal(none.default, null);

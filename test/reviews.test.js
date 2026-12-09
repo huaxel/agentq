@@ -402,12 +402,38 @@ test('agentq review amend refuses no fields, a bad enum, or an unknown id', () =
   }
 });
 
+test('review add refuses unresolved task links without recording a verdict', t => {
+  const fixture = writeRoutingFixture();
+  t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+  const { db, dbPath } = openFreshDb(path.join(fixture.root, 'data'));
+  try {
+    const insert = db.prepare('INSERT INTO tasks(id, created_at) VALUES (?, ?)');
+    insert.run('abcdef-1', NOW);
+    insert.run('abcdef-2', NOW);
+    for (const [prefix, reason] of [['abcdef', /Ambiguous id prefix/], ['missing', /No task found/]]) {
+      const result = runCli(dbPath, ['review', 'add', '--model', CHEAP_MODEL, '--tier', 'medium',
+        '--verdict', 'accepted', '--task', prefix], fixture.env());
+      assert.equal(result.exitCode, 1);
+      assert.match(result.stderr, reason);
+    }
+    assert.deepEqual(dbModule.listReviews(db), []);
+  } finally { db.close(); }
+});
+
 test('agentq review amend writes the trace (amended_at) and frozen-over fields', () => {
   const fixture = writeRoutingFixture();
   const dbPath = path.join(fixture.root, 'data', 'orchestrator.sqlite');
   try {
-    const added = runCli(dbPath, ['review', 'add', '--model', CHEAP_MODEL, '--tier', 'medium', '--verdict', 'accepted', '--task', 'task-1', '--reviewer', 'owner', '--json'], fixture.env());
+    const queue = dbModule.openDb(dbPath);
+    dbModule.initSchema(queue);
+    const task = dbModule.createTask(queue, { kind: 'prompt', prompt: 'fixture', model: 'auto' });
+    dbModule.createTaskEvent(queue, task.id, 'model-chosen', { model: CHEAP_MODEL, tier: 'big' });
+    queue.prepare("UPDATE tasks SET status='succeeded' WHERE id=?").run(task.id);
+    queue.close();
+    const added = runCli(dbPath, ['review', 'add', '--verdict', 'accepted', '--task', task.id.slice(0, 8), '--reviewer', 'owner', '--json'], fixture.env());
+    assert.equal(added.exitCode, 0, added.stderr);
     const id = JSON.parse(added.stdout).review.id;
+    assert.equal(JSON.parse(added.stdout).review.tier, 'big');
 
     const before = dbModule.openDb(dbPath);
     assert.equal(dbModule.listReviews(before, { model: CHEAP_MODEL })[0].amended_at, null);
@@ -420,7 +446,7 @@ test('agentq review amend writes the trace (amended_at) and frozen-over fields',
     assert.match(row.amended_at, /^\d{4}-\d{2}-\d{2}T/, 'amended_at is stamped');
     assert.equal(row.note, 'ci failed after all');
     assert.equal(row.model, CHEAP_MODEL, 'model cannot be changed');
-    assert.equal(row.task_id, 'task-1', 'task cannot be changed');
+    assert.equal(row.task_id, task.id, 'the prefix resolves to the full id and survives amendment');
     assert.equal(row.reviewer, 'owner', 'reviewer cannot be changed');
     after.close();
   } finally {
@@ -685,4 +711,66 @@ test('track_records without an injected source is a clear tool error, not a cras
     () => tool(buildReadTools(deps), 'track_records').handler({}),
     /track records are unavailable/,
   );
+});
+
+test('review costs measures priced single-attempt work without multiplying reviews', t => {
+  const root = tmpdir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { db, dbPath } = openFreshDb(root);
+  const add = (id, verdict, cost) => {
+    db.prepare("INSERT INTO tasks(id, repo, attempts, status, created_at) VALUES (?, 'repo', 1, ?, ?)").run(id, verdict === 'rejected' ? 'failed' : 'succeeded', NOW);
+    dbModule.addReview(db, { taskId: id, model: 'm', tier: 'medium', verdict });
+    if (cost !== null) dbModule.recordUsage(db, { taskId: id, cost });
+  };
+  add('a', 'accepted', 2);
+  add('b', 'accepted-with-fixes', 3);
+  add('c', 'rejected', 1);
+  add('d', 'accepted', 0);
+  add('e', 'accepted', null);
+  add('f', 'accepted', 20);
+  dbModule.addReview(db, { taskId: 'f', model: 'm', tier: 'medium', verdict: 'accepted' });
+  add('g', 'accepted', 30);
+  db.prepare("INSERT INTO task_events(task_id,event,created_at) VALUES ('g','requeued',?)").run(NOW);
+  for (const status of ['failed', 'running', 'pending', 'canceled']) {
+    db.prepare('INSERT INTO tasks(id, status, created_at) VALUES (?, ?, ?)').run(`extra-${status}`, status, NOW);
+  }
+  db.close();
+  const result = runCli(dbPath, ['review', 'costs', '--json']);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    rows: [{ model: 'm', tier: 'medium', repo: 'repo', tasks: 3, accepted: 1, recordedUsd: 6, usdPerAccepted: 6 }],
+    excludedReviews: { multiple_reviews: 2, no_usage: 1, unpriced: 1, ambiguous_attempt: 1 },
+    coverage: { succeeded: { finished: 6, reviewed: 6 }, failed: { finished: 2, reviewed: 1 } },
+  });
+});
+
+test('review inbox lists finished tasks in order until a linked verdict is recorded', t => {
+  const fixture = writeRoutingFixture();
+  t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+  const { db, dbPath } = openFreshDb(path.join(fixture.root, 'data'));
+  try {
+    const insert = db.prepare('INSERT INTO tasks(id, status, created_at, finished_at) VALUES (?, ?, ?, ?)');
+    for (const [id, status, finished] of [
+      ['oldest-task', 'failed', '2026-01-01'], ['newer-b', 'succeeded', NOW], ['newer-a', 'failed', NOW],
+      ['undated', 'succeeded', null], ['in-progress', 'running', null], ['pending', 'pending', null],
+      ['cancelled', 'canceled', NOW],
+    ]) insert.run(id, status, NOW, finished);
+    db.prepare('UPDATE tasks SET model=?').run(CHEAP_MODEL);
+    dbModule.addReview(db, { model: CHEAP_MODEL, tier: 'small', verdict: 'accepted' });
+  } finally { db.close(); }
+  const inbox = (...args) => runCli(dbPath, ['review', 'inbox', '--json', ...args], fixture.env());
+  const ids = result => {
+    assert.equal(result.exitCode, 0, result.stderr);
+    return JSON.parse(result.stdout).map(row => row.id);
+  };
+  assert.deepEqual(ids(inbox('--limit', '2')), ['oldest-task', 'newer-a']);
+  assert.match(inbox('--limit', '0').stderr, /--limit must/);
+  const submit = (id, ...extra) => runCli(dbPath, ['review', 'add', '--task', id, '--verdict', 'accepted', ...extra], fixture.env());
+  assert.match(submit('in-progress').stderr, /only a succeeded or failed task/);
+  assert.match(submit('oldest', '--model', 'different').stderr, /disagrees with recorded model/);
+  assert.equal(ids(inbox())[0], 'oldest-task', 'a mismatch did not write a review');
+  const added = runCli(dbPath, ['review', 'add', '--task', 'oldest', '--model', CHEAP_MODEL,
+    '--tier', 'small', '--verdict', 'rejected'], fixture.env());
+  assert.equal(added.exitCode, 0, added.stderr);
+  assert.deepEqual(ids(inbox()), ['newer-a', 'newer-b', 'undated']);
 });

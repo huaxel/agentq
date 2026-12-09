@@ -2,7 +2,7 @@
  * Shared `--since` parsing for the collectors — one default date instead of the
  * same `'20260501'` literal copied into four files. ccusage accepts YYYYMMDD or
  * YYYY-MM-DD; we normalize to the dash-free form.
- *
+ */
 
 /**
  * Effective default collection window. The hard-coded literal is the local
@@ -21,7 +21,10 @@ function parseSinceArg(argv, fallback = defaultSince()) {
   if (i !== -1 && !argv[i + 1]) {
     throw new Error('--since flag provided but no value follows it. Expected YYYY-MM-DD or YYYYMMDD.');
   }
-  const val = (i !== -1 && argv[i + 1]) ? argv[i + 1] : fallback;
+  return normalizeSinceDate(i === -1 ? fallback : argv[i + 1]);
+}
+
+function normalizeSinceDate(val) {
   if (typeof val !== 'string') {
     throw new Error('Missing required argument: --since YYYY-MM-DD');
   }
@@ -39,4 +42,4 @@ function parseSinceArg(argv, fallback = defaultSince()) {
   return clean;
 }
 
-module.exports = { parseSinceArg, defaultSince };
+module.exports = { parseSinceArg, defaultSince, normalizeSinceDate };

@@ -16,7 +16,7 @@
  * Roles, in the order they are reported:
  *
  *   cheapest    lowest effectiveCostPerMTok — the pace-adjusted price floor,
- *               whatever health order says
+ *               whatever health order says; absent when every price is unknown
  *   smartest    highest intelligence; a real score beats an estimate on a tie
  *   expiring    the most-behind path: among choices whose pace is `behind`,
  *               the lowest projectedPct, which is the most quota projected to
@@ -24,9 +24,7 @@
  *               choice is behind pace.
  *   best-value  highest intelligence / effectiveCostPerMTok among paid choices.
  *               A free (local) choice only qualifies when no paid choice
- *               exists. A choice that already earned a role is offered again
- *               only when nothing else qualifies, so the role shows a
- *               different trade-off whenever one exists.
+ *               exists. A winner may already have another role.
  *
  * A choice that earns several roles is ONE option carrying all of them, and
  * the remaining slots are filled in rank order with role `alternative`.
@@ -170,6 +168,8 @@ function toOption(choice, roles) {
     roles: [...roles].sort((a, b) => roleRank(a) - roleRank(b)),
     intelligence: finiteOrNull(choice.intelligence),
     intelligenceSource: choice.intelligenceSource ?? null,
+    aaIndex: finiteOrNull(choice.aaIndex),
+    calibration: choice.calibration ?? null,
     costPerMTok: finiteOrNull(choice.costPerMTok),
     costSource: choice.costSource ?? null,
     // How a mix-derived cost was computed. Carried through, never recomputed:
@@ -194,7 +194,7 @@ function toOption(choice, roles) {
  *
  * @param {any[]} choices ranked choices from src/core/routing.js `rank()`
  * @param {{ max?: number }} [options]
- * @returns {Array<{ id: string, path: string, pathName: string, roles: string[], intelligence: number|null, intelligenceSource: string|null, costPerMTok: number|null, costSource: string|null, costBasis: import('./catalog.js').CostBasis|null, dataSharing: boolean, effectiveCostPerMTok: number|null, pace: import('./capacity.js').QuotaPace|null, quotaPressure: number|null, headroomPct: number|null, resetsAt: string|null, capacityState: string, trackRecord: { n: number, accepted: number, withFixes: number, rejected: number, rate: number, lowerBound: number }|null, reasons: string[] }>}
+ * @returns {Array<{ id: string, path: string, pathName: string, roles: string[], intelligence: number|null, intelligenceSource: string|null, aaIndex: number|null, calibration: import('./catalog.js').CatalogEntry['calibration'], costPerMTok: number|null, costSource: string|null, costBasis: import('./catalog.js').CostBasis|null, dataSharing: boolean, effectiveCostPerMTok: number|null, pace: import('./capacity.js').QuotaPace|null, quotaPressure: number|null, headroomPct: number|null, resetsAt: string|null, capacityState: string, trackRecord: { n: number, accepted: number, withFixes: number, rejected: number, rate: number, lowerBound: number }|null, reasons: string[] }>}
  */
 function shortlist(choices, { max = DEFAULT_MAX } = {}) {
   const ranked = Array.isArray(choices)
@@ -224,7 +224,8 @@ function shortlist(choices, { max = DEFAULT_MAX } = {}) {
 
   // The price floor. Health order may have moved choices[0], so the cheapest
   // is found by cost, not by position.
-  assign(pickRole(ranked, compareCheapest, usedPaths()), 'cheapest');
+  const knownPrices = ranked.filter((choice) => Number.isFinite(costKey(choice)));
+  assign(pickRole(knownPrices, compareCheapest, usedPaths()), 'cheapest');
 
   // Only a scored choice can be the smartest one.
   const scored = ranked.filter((choice) => finiteOrNull(choice.intelligence) !== null);
@@ -241,8 +242,7 @@ function shortlist(choices, { max = DEFAULT_MAX } = {}) {
   const paid = priced.filter((choice) => costKey(choice) > 0);
   const free = priced.filter((choice) => costKey(choice) === 0);
   const pool = paid.length ? paid : free;
-  const unpicked = pool.filter((choice) => !isPicked(choice));
-  assign(pickRole(unpicked.length ? unpicked : pool, compareBestValue, usedPaths()), 'best-value');
+  assign(pickRole(pool, compareBestValue, usedPaths()), 'best-value');
 
   // Fill the remaining slots in rank order, never past the choices we have.
   for (const choice of ranked) {

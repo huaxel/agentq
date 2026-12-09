@@ -88,11 +88,11 @@ function tool(name, deps) {
   return found;
 }
 
-test('buildReadTools declares eight read-only tools with JSON schemas', () => {
+test('buildReadTools declares ten read-only tools with JSON schemas', () => {
   const { deps } = fakeDeps();
   const tools = buildReadTools(deps);
   assert.deepEqual(tools.map((entry) => entry.name), [
-    'capacity_overview', 'list_models', 'recommend_model', 'recommend_for_task', 'path_gaps', 'track_records', 'list_tasks', 'get_task',
+    'capacity_overview', 'list_models', 'recommend_model', 'recommend_for_task', 'path_gaps', 'track_records', 'review_costs', 'review_inbox', 'list_tasks', 'get_task',
   ]);
   for (const entry of tools) {
     assert.deepEqual(entry.annotations, { readOnlyHint: true });
@@ -230,6 +230,27 @@ test('recommend_model passes validated options and returns the shortlist', () =>
   // The full ranked lists are opt-in: they are what makes the payload unusable.
   assert.equal(result.choices, undefined);
   assert.equal(result.rejected, undefined);
+});
+
+test('compact recommendations retain calibration for a nondefault estimated option', () => {
+  const { recommend } = require('../src/core/routing.js');
+  const calibration = { n: 9, r: 0.937, rmse: 2.71, snapshotVersion: 'fixture', generatedAt: '2026-11-08' };
+  const catalog = [
+    { id: 'measured', path: 'codex', intelligence: 45, intelligenceSource: 'roi', costPerMTok: 1 },
+    { id: 'estimate', path: 'codex', intelligence: 53.95, intelligenceSource: 'aa-estimate', aaIndex: 37, calibration, costPerMTok: 3 },
+  ];
+  const capacity = new Map(CAPACITY.map(row => [row.path, row]));
+  const { deps } = fakeDeps({ recommend: args => recommend({ ...args, catalog, capacity }) });
+  const result = tool('recommend_model', deps).handler({});
+  assert.equal(result.choices, undefined);
+  assert.equal(result.default.id, 'measured');
+  const estimated = result.options.find(o => o.roles.includes('smartest'));
+  assert.equal(estimated.id, 'estimate');
+  assert.equal(estimated.aaIndex, 37);
+  assert.deepEqual(estimated.calibration, calibration);
+  const measured = result.options.find(o => o.id === 'measured');
+  assert.equal(measured.calibration, null);
+  assert.equal(measured.aaIndex, null);
 });
 
 test('recommend_model returns the full ranked lists only with verbose', () => {
@@ -545,7 +566,7 @@ test('bin/agentq-mcp.js completes an initialize + tools/list handshake over stdi
   assert.equal(list.id, 2);
   assert.deepEqual(list.result.tools.map((entry) => entry.name), [
     'capacity_overview', 'list_models', 'recommend_model', 'recommend_for_task', 'path_gaps',
-    'track_records', 'list_tasks', 'get_task',
+    'track_records', 'review_costs', 'review_inbox', 'list_tasks', 'get_task',
     // dispatch_status is a read tool: it reports a task's state and the log of
     // a worker this server dispatched. dispatch_task stays behind --allow-write.
     'dispatch_status',
@@ -756,4 +777,53 @@ test('path_gaps returns the routing core report', () => {
 test('path_gaps says what is missing when the host wires no gap source', () => {
   const { deps } = fakeDeps();
   assert.throws(() => tool('path_gaps', deps).handler({}), /does not expose getPathGaps/);
+});
+
+test('review_costs matches CLI JSON over read-only stdio', async t => {
+  const { openDb, initSchema, addReview, recordUsage } = require('../src/queue/db.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-costs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'queue.sqlite');
+  const db = openDb(dbPath);
+  try {
+    initSchema(db);
+    db.prepare("INSERT INTO tasks(id, repo, attempts, created_at) VALUES ('t', 'repo', 1, '2026-01-01')").run();
+    addReview(db, { taskId: 't', model: 'model', tier: 'small', verdict: 'rejected' });
+    recordUsage(db, { taskId: 't', cost: 0.75 });
+    addReview(db, { model: 'model', tier: 'medium', verdict: 'accepted' });
+  } finally { db.close(); }
+  const { lines } = await runServer([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'review_costs', arguments: {} } },
+  ], { env: { AGENTQ_ORCHESTRATOR_DB: dbPath } });
+  const report = JSON.parse(lines[1]).result.structuredContent;
+  const cli = require('node:child_process').execFileSync(process.execPath,
+    [path.join(ROOT, 'bin/agentq.js'), '--db', dbPath, 'review', 'costs', '--json'], { encoding: 'utf8' });
+  assert.deepEqual(report, JSON.parse(cli));
+  assert.equal(report.rows[0].usdPerAccepted, null);
+  assert.equal(report.rows[0].recordedUsd, 0.75);
+  assert.deepEqual(report.excludedReviews, { no_linked_task: 1 });
+  assert.deepEqual(report.coverage, { succeeded: { finished: 0, reviewed: 0 }, failed: { finished: 0, reviewed: 0 } });
+});
+
+test('review_inbox lists only unreviewed completions through the read-only server', async t => {
+  const { openDb, initSchema, addReview } = require('../src/queue/db.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-inbox-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'queue.sqlite');
+  const db = openDb(dbPath);
+  try {
+    initSchema(db);
+    const insert = db.prepare(`INSERT INTO tasks(id, repo, status, created_at, finished_at, prompt)
+      VALUES (?, 'repo', 'failed', '2026-01-01', ?, 'private prompt')`);
+    for (const [id, day] of [['reviewed', '01'], ['waiting', '02'], ['later', '03']]) insert.run(id, `2026-01-${day}`);
+    addReview(db, { taskId: 'reviewed', model: 'model', tier: 'small', verdict: 'rejected' });
+  } finally { db.close(); }
+  const { lines } = await runServer([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'review_inbox', arguments: { limit: 1 } } },
+  ], { env: { AGENTQ_ORCHESTRATOR_DB: dbPath } });
+  assert.deepEqual(JSON.parse(lines[1]).result.structuredContent, {
+    count: 1, tasks: [{ id: 'waiting', repo: 'repo', status: 'failed', finished_at: '2026-01-02' }],
+  });
 });

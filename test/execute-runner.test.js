@@ -147,3 +147,28 @@ test('runOnce re-throws the original error even when sink.recover() itself throw
     },
   );
 });
+
+test('runOnce does not spawn if the sink cannot persist the launch coordinates', async t => {
+  const root = tmpdir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const executor = path.join(root, 'executor');
+  fs.writeFileSync(executor, '#!/bin/sh\ntouch launched\n', { mode: 0o700 });
+  let recovered;
+  const sink = {
+    jobLogPath: () => path.join(root, 'job.log'),
+    worktreePath: () => path.join(root, 'unused'),
+    async recordExecutorLaunch(job, { attemptId, resultPath }) {
+      assert.equal(job.claim_token, 'current');
+      assert.ok(path.basename(path.dirname(resultPath)).includes(attemptId));
+      assert.ok(fs.statSync(path.dirname(resultPath)).isDirectory());
+      assert.equal(fs.existsSync(resultPath), false);
+      await Promise.resolve();
+      throw new Error('launch journal unavailable');
+    },
+    recover: async (_job, err) => { recovered = err; },
+  };
+  const job = { id: 1, kind: 'feedback', prompt: 'fixture', repo_path: root, model: 'test-model' };
+  await assert.rejects(runOnce(job, { executor }, { sink }, { model: job.model, claim_token: 'current' }), /launch journal unavailable/);
+  assert.equal(recovered.message, 'launch journal unavailable');
+  assert.equal(fs.existsSync(path.join(root, 'launched')), false);
+});

@@ -15,11 +15,11 @@
  * assumptions you can edit in the config.
  *
  * Usage:
- *   node src/collect-value-run.js                 # write data/value-run.json
- *   node src/collect-value-run.js --since 20260501
- *   node src/collect-value-run.js --dry-run       # print, don't write
- *   node src/collect-value-run.js --tokscale      # ONE tokscale scan (aggregate, date-less)
- *   node src/collect-value-run.js --tokscale --daily  # per-day tokscale graph (feeds Strategy A)
+ *   npm run collect-value-run                     # write data/value-run.json
+ *   npm run collect-value-run -- --since 20260501
+ *   npm run collect-value-run -- --dry-run         # print, don't write
+ *   npm run collect-value-run -- --tokscale        # ONE tokscale scan (aggregate, date-less)
+ *   npm run collect-value-run -- --tokscale --daily # per-day tokscale graph (feeds Strategy A)
  * Env: VALUE_RUN_SOURCE=tokscale | tokscale-graph (same as the two flags)
  * Env speed knobs:
  *   CCUSAGE_CONCURRENCY=4                         # parallel per-agent scans
@@ -29,88 +29,50 @@
 
 const fs = require('fs');
 const path = require('path');
-const { agentqHome, homeDataPath, loadRoiConfig } = require('../../lib/home.js');
+const { agentqHome, homeDataPath, homeLoadOptional, loadRoiConfig } = require('../../lib/home.js');
 const { parseSinceArg: parseSince } = require('../../lib/since.js');
-const { runCcusageJson, runCcusageJsonAsync } = require('../../lib/ccusage-runner.js');
+const { ccusageJsonArgs, runCcusageJsonAsync } = require('../../lib/ccusage-runner.js');
+const { getCcusageUsageAsync } = require('../ccusage-adapter.js');
+const { snapshotWriteDecision } = require('./snapshot-write.js');
 
 
-/**
- * Load pricing data for model price aliases.
- */
-function loadPricing() {
-  const p = homeDataPath('pricing.json');
-  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return { models: {} }; }
-}
+function computeModelCost(record, key, aliases, pricingModels, priceOverrides) {
+  if (record.cost && record.cost > 0) return record.cost;
 
-function ccusageJsonArgs(command, since) {
-  const args = [command, '--json'];
-  // Default to offline for speed — live pricing is redundant since we collect
-  // fresh pricing via collect/pricing.js and the pipeline uses that for ROI
-  // scoring. Set CCUSAGE_OFFLINE=0 to force live pricing if needed.
-  const offline = process.env.CCUSAGE_OFFLINE ?? '1';
-  if (offline === '1') args.push('--offline');
-  args.push('--since', since);
-  return args;
-}
-
-/**
- * Get the effective per-token cost for a model given its breakdown row
- * and an optional price alias from config.
- */
-function computeModelCost(mb, modelKey, aliases, pricingModels, costBlend, priceOverrides = {}) {
-  // If ccusage already has a cost, use it
-  if (mb.cost && mb.cost > 0) return mb.cost;
-
-  // Exact-key price override wins (models models.dev/OpenRouter don't expose,
-  // e.g. Fireworks router keys).
-  const ov = priceOverrides[modelKey] || priceOverrides[modelKey.toLowerCase()];
-  if (ov) {
-    const inp = (mb.inputTokens || 0) * (ov.input || 0) / 1_000_000;
-    const out = (mb.outputTokens || 0) * (ov.output || 0) / 1_000_000;
-    const cache = (mb.cacheReadTokens || 0) * (ov.cache || ov.input || 0) / 1_000_000;
-    const creation = (mb.cacheCreationTokens || 0) * (ov.input || 0) / 1_000_000;
-    return inp + out + cache + creation;
+  // Prefer an explicit price override, otherwise resolve a case-insensitive alias.
+  const lowerKey = key.toLowerCase();
+  let price = priceOverrides[key] || priceOverrides[lowerKey];
+  if (!price) {
+    const aliasKey = Object.keys(aliases).find(k => k.toLowerCase() === lowerKey);
+    const pricing = aliasKey ? pricingModels[aliases[aliasKey]] : null;
+    price = pricing?.openrouter || pricing?.opencode;
   }
+  if (!price) return 0;
 
-  // Try price alias (case-insensitive)
-  const lowerKey = modelKey.toLowerCase();
-  const aliasKey = Object.keys(aliases).find(k => k.toLowerCase() === lowerKey);
-  const alias = aliasKey ? aliases[aliasKey] : null;
-  if (!alias) return 0;
-
-  const priceData = pricingModels[alias];
-  if (!priceData) return 0;
-
-  const p = priceData.openrouter || priceData.opencode;
-  if (!p) return 0;
-
-  const inp = (mb.inputTokens || 0) * (p.input || 0) / 1_000_000;
-  const out = (mb.outputTokens || 0) * (p.output || 0) / 1_000_000;
-  const cache = (mb.cacheReadTokens || 0) * (p.cache || p.input || 0) / 1_000_000;
-  const creation = (mb.cacheCreationTokens || 0) * (p.input || 0) / 1_000_000;
-  return inp + out + cache + creation;
+  const input = (record.inputTokens || 0) * (price.input || 0) / 1_000_000;
+  const output = (record.outputTokens || 0) * (price.output || 0) / 1_000_000;
+  const read = (record.cacheReadTokens || 0) * (price.cache || price.input || 0) / 1_000_000;
+  const write = (record.cacheWriteTokens || 0) * (price.input || 0) / 1_000_000;
+  return input + output + read + write;
 }
 
 /**
- * Split multi-provider agent costs using ccusage daily modelBreakdowns
+ * Split multi-provider agent costs using normalized ccusage daily records
  * and config.modelPathPatterns. Returns { perPath, perAgentCosts } where
  * perAgentCosts is { agent: totalCost } for the pattern-based agents.
  */
-function collectModelPatternsFromRows(rows, config) {
+function collectModelPatternsFromRecords(records, config, pricingModels = {}) {
   const patterns = config.modelPathPatterns || {};
   const patternAgents = Object.keys(patterns);
   if (!patternAgents.length) return { perPath: {}, perAgentCosts: {} };
 
   const aliases = config.modelPriceAliases || {};
-  const pricingData = loadPricing();
-  const pricingModels = pricingData.models || {};
-  const costBlend = config.costBlend || {};
   const priceOverrides = config.priceOverrides || {};
   const perPath = {};         // pathId -> cost
   const perAgentCosts = {};   // agent -> totalCost
 
-  for (const row of rows) {
-    const mn = row.modelName || row.model || '';
+  for (const record of records || []) {
+    const mn = record.model;
     if (!mn) continue;
 
     // Check each agent that has patterns
@@ -123,12 +85,7 @@ function collectModelPatternsFromRows(rows, config) {
 
       for (const p of agentPatterns) {
         if (stripped.includes(p.match)) {
-          const cost = computeModelCost({
-            ...row,
-            // Raw ccusage rows call this cacheCreationTokens; usageRecords
-            // normalize the same field to cacheWriteTokens.
-            cacheCreationTokens: row.cacheCreationTokens ?? row.cacheWriteTokens,
-          }, stripped, aliases, pricingModels, costBlend, priceOverrides);
+          const cost = computeModelCost(record, stripped, aliases, pricingModels, priceOverrides);
           if (cost > 0) {
             perPath[p.path] = (perPath[p.path] || 0) + cost;
             perAgentCosts[agent] = (perAgentCosts[agent] || 0) + cost;
@@ -144,33 +101,6 @@ function collectModelPatternsFromRows(rows, config) {
   for (const [agent, c] of Object.entries(perAgentCosts)) perAgentCosts[agent] = Math.round(c * 100) / 100;
 
   return { perPath, perAgentCosts };
-}
-
-function dailyRows(daily) {
-  const rows = [];
-  const days = Array.isArray(daily?.daily) ? daily.daily : [];
-  for (const day of days) rows.push(...(day.modelBreakdowns || []));
-  return rows;
-}
-
-function collectModelPatternsFromRecords(records, config) {
-  return collectModelPatternsFromRows(records || [], config);
-}
-
-function collectModelPatterns(since, config) {
-  const daily = runCcusageJson(ccusageJsonArgs('daily', since));
-  return collectModelPatternsFromRows(dailyRows(daily), config);
-}
-
-async function collectModelPatternsAsync(since, config) {
-  const daily = await runCcusageJsonAsync(ccusageJsonArgs('daily', since));
-  return collectModelPatternsFromRows(dailyRows(daily), config);
-}
-
-/** Run `ccusage <agent> --json --since <date>`, return totalCost or null.
- *  Live pricing by default (offline undercounts ~2×); CCUSAGE_OFFLINE=1 opts out. */
-function agentArgs(agent, since) {
-  return ccusageJsonArgs(agent, since);
 }
 
 function costFromJson(j) {
@@ -191,18 +121,10 @@ function agentTimeoutMs() {
   return positiveNumberEnv('CCUSAGE_AGENT_TIMEOUT_MS', 180000);
 }
 
-function agentCost(agent, since) {
-  try {
-    return costFromJson(runCcusageJson(agentArgs(agent, since), { timeout: agentTimeoutMs() }));
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-}
-
-async function agentCostAsync(agent, since) {
+async function agentCost(agent, since) {
   const started = Date.now();
   try {
-    const r = costFromJson(await runCcusageJsonAsync(agentArgs(agent, since), { timeout: agentTimeoutMs() }));
+    const r = costFromJson(await runCcusageJsonAsync(ccusageJsonArgs(agent, since), { timeout: agentTimeoutMs() }));
     return { ...r, ms: Date.now() - started };
   } catch (e) {
     return { ok: false, error: e.message, ms: Date.now() - started };
@@ -222,38 +144,6 @@ function selectedAgentEntries(map) {
   return entries.filter(([agent]) => allow.has(agent));
 }
 
-function collect(since, config) {
-  const map = config.agentPathMap || {};
-  const patterns = config.modelPathPatterns || {};
-  const patternAgents = new Set(Object.keys(patterns));
-  const entries = selectedAgentEntries(map).filter(([agent]) => !patternAgents.has(agent));
-  const perAgent = {};   // agent -> cost
-  const perPath = {};    // pathId -> cost
-  const errors = [];
-
-  // 1. Single-provider agents: per-agent commands
-  for (const [agent, pathId] of entries) {
-    const r = agentCost(agent, since);
-    if (!r.ok && r.error) { errors.push(`${agent}: ${r.error}`); continue; }
-    if (!r.cost) continue;
-    perAgent[agent] = r.cost;
-    perPath[pathId] = (perPath[pathId] || 0) + r.cost;
-  }
-
-  // 2. Multi-provider agents: split via daily modelBreakdowns
-  if (patternAgents.size) {
-    const { perPath: patPath, perAgentCosts: patAgent } = collectModelPatterns(since, config);
-    for (const [path, c] of Object.entries(patPath)) {
-      perPath[path] = (perPath[path] || 0) + c;
-    }
-    for (const [agent, c] of Object.entries(patAgent)) {
-      perAgent[agent] = (perAgent[agent] || 0) + c;
-    }
-  }
-
-  return { perAgent, perPath, errors, timings: {}, attempted: entries.map(([agent]) => agent) };
-}
-
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
   let next = 0;
@@ -267,13 +157,19 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+function valueRunSource(argv, env = process.env) {
+  if (env.VALUE_RUN_SOURCE === 'tokscale-graph') return 'tokscale-graph';
+  if (!argv.includes('--tokscale') && env.VALUE_RUN_SOURCE !== 'tokscale') return 'ccusage';
+  return argv.includes('--daily') ? 'tokscale-graph' : 'tokscale';
+}
+
 async function collectAsync(since, config, opts = {}) {
   // tokscale mode: ONE Rust scan replaces per-agent ccusage subcommands +
   // daily modelBreakdowns pattern split + the pi session scanner. Records are
   // routed by provider (providerPathMap) then client (agentPathMap).
   //   - 'tokscale'          aggregate over the range (date-less records)
   //   - 'tokscale-graph'    per-day records (feeds Strategy A + usageRecords)
-  const source = opts.source || process.env.VALUE_RUN_SOURCE || 'ccusage';
+  const source = opts.source || valueRunSource([]);
   if (source === 'tokscale-graph') {
     const { collectTokscaleGraphValueRun } = require('./value-run-tokscale.js');
     console.error('  value-run: using tokscale graph (one Rust scan, per-day) instead of ccusage per-agent');
@@ -285,6 +181,7 @@ async function collectAsync(since, config, opts = {}) {
     return collectTokscaleValueRun(since, config, opts);
   }
 
+  const pricingModels = opts.pricingModels ?? (homeLoadOptional('data/pricing.json')?.models || {});
   const map = config.agentPathMap || {};
   const patterns = config.modelPathPatterns || {};
   const patternAgents = new Set(Object.keys(patterns));
@@ -303,7 +200,7 @@ async function collectAsync(since, config, opts = {}) {
   // 1. Single-provider agents: per-agent commands (fast)
   const results = await mapLimit(entries, concurrency, async ([agent, pathId]) => {
     console.error(`    → ccusage ${agent} started`);
-    const r = await agentCostAsync(agent, since);
+    const r = await agentCost(agent, since);
     const status = r.ok ? `$${Number(r.cost || 0).toFixed(2)}` : `skipped (${r.error || 'no data'})`;
     console.error(`    ✓ ccusage ${agent} done in ${(r.ms / 1000).toFixed(1)}s — ${status}`);
     return { agent, pathId, ...r };
@@ -321,22 +218,15 @@ async function collectAsync(since, config, opts = {}) {
   // shares its usage-by-model scan here so we don't run `ccusage daily` twice.
   if (patternAgents.size) {
     const patStart = Date.now();
-    const shared = opts.usagePromise ? ' from shared usage-by-model records' : '';
-    console.error(`  value-run: scanning daily modelBreakdowns for pattern agents (${[...patternAgents].join(', ')})${shared}`);
+    const shared = Boolean(opts.usagePromise);
+    console.error(`  value-run: scanning daily modelBreakdowns for pattern agents (${[...patternAgents].join(', ')})${shared ? ' from shared usage-by-model records' : ''}`);
     try {
-      let patternResult = null;
-      if (opts.usagePromise) {
-        const usage = await opts.usagePromise;
-        if (usage?.available && Array.isArray(usage.records)) {
-          patternResult = collectModelPatternsFromRecords(usage.records, config);
-        } else if (usage?.error) {
-          errors.push(`model-patterns: ${usage.error} (shared usage scan unavailable; skipped pattern attribution)`);
-          patternResult = { perPath: {}, perAgentCosts: {} };
-        }
+      const usage = await (opts.usagePromise || getCcusageUsageAsync(since));
+      if (!usage?.available || !Array.isArray(usage.records)) {
+        const error = usage?.error || 'daily usage unavailable';
+        throw new Error(shared ? `${error} (shared usage scan unavailable; skipped pattern attribution)` : error);
       }
-      if (!patternResult) patternResult = await collectModelPatternsAsync(since, config);
-
-      const { perPath: patPath, perAgentCosts: patAgent } = patternResult;
+      const { perPath: patPath, perAgentCosts: patAgent } = collectModelPatternsFromRecords(usage.records, config, pricingModels);
       for (const [path, c] of Object.entries(patPath)) {
         perPath[path] = (perPath[path] || 0) + c;
       }
@@ -366,8 +256,6 @@ async function collectAsync(since, config, opts = {}) {
       const { scanPiSessions } = require('../../lib/pi-session-scanner.js');
       const providerPathMap = config.providerPathMap || {};
       const modelPriceAliases = config.modelPriceAliases || {};
-      const pricingData = loadPricing();
-      const pricingModels = pricingData.models || {};
       piResult = scanPiSessions(since, providerPathMap, {
         modelPriceAliases,
         pricingModels,
@@ -404,21 +292,16 @@ async function main() {
   const dry = argv.includes('--dry-run');
   const config = loadRoiConfig();
   const started = Date.now();
-  // tokscale modes: --tokscale (aggregate) or --tokscale --daily (per-day graph),
-  // each also selectable via VALUE_RUN_SOURCE=tokscale / tokscale-graph.
-  const envSource = process.env.VALUE_RUN_SOURCE;
-  const useTokscale = argv.includes('--tokscale') || envSource === 'tokscale';
-  const useGraph = useTokscale && (argv.includes('--daily') || envSource === 'tokscale-graph');
-
   const { perAgent, perPath, errors, timings, concurrency, attempted, source } =
-    await collectAsync(since, config, { source: useGraph ? 'tokscale-graph' : (useTokscale ? 'tokscale' : undefined) });
+    await collectAsync(since, config, { source: valueRunSource(argv) });
+  const useTokscale = source !== 'ccusage';
 
   // value-run.json stays a flat { pathId: usd } so pipeline reads it directly;
   // provenance goes under _meta (pipeline ignores keys it doesn't recognize).
   const round = n => Math.round(n * 100) / 100;
 
   const patternAgents = Object.keys(config.modelPathPatterns || {});
-  const srcForMeta = useGraph
+  const srcForMeta = source === 'tokscale-graph'
     ? 'tokscale graph (per-day client,provider,model, routed via providerPathMap/agentPathMap)'
     : useTokscale
       ? 'tokscale (client,provider,model, routed via providerPathMap/agentPathMap)'
@@ -435,7 +318,7 @@ async function main() {
   for (const [a, c] of Object.entries(perAgent).sort((x, y) => y[1] - x[1])) {
     const secs = timings[a] == null ? '' : `  ${(timings[a] / 1000).toFixed(1)}s`;
     const via = useTokscale
-      ? ` -> ${config.agentPathMap[a] || '?'}`
+      ? ` -> ${config.agentPathMap?.[a] || '?'}`
       : patternSet.has(a) ? ' (split via modelPathPatterns)' : a === 'pi' ? ' (pi session scanner)' : ` -> ${config.agentPathMap[a]}`;
     console.error(`  ${a.padEnd(10)} $${c.toFixed(2).padStart(9)}${via}${secs}`);
   }
@@ -469,27 +352,16 @@ function readPreviousPaths() {
   } catch { return null; }
 }
 
-// Decide what a collection result may do to data/value-run.json. Same rule
-// as pricing/quota: an all-failure run must never wipe last-known values
-// (here: real per-path dollars supplementing stale machine imports).
-// Returns 'write' (new data), 'keep' (empty result, previous exists), or
-// 'empty' (empty result, nothing previous).
+// Metadata alone is not collected usage.
 function resolveValueRunWrite(prevPaths, out) {
-  const next = out ? Object.keys(out).filter(k => k !== '_meta') : [];
-  if (next.length > 0) return 'write';
-  const prevKeys = prevPaths ? Object.keys(prevPaths).length : 0;
-  return prevKeys > 0 ? 'keep' : 'empty';
+  const { _meta, ...paths } = out || {};
+  return snapshotWriteDecision(prevPaths, paths);
 }
 
 if (require.main === module) main().catch(err => { console.error(err.message); process.exit(1); });
 module.exports = {
-  collect,
   collectAsync,
-  collectModelPatterns,
-  collectModelPatternsAsync,
   collectModelPatternsFromRecords,
-  agentCost,
-  agentCostAsync,
-  parseSince,
   resolveValueRunWrite,
+  valueRunSource,
 };

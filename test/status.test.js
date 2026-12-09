@@ -186,6 +186,19 @@ test('--limit 1 shows one row and a `showing 1 of N` footer', () => {
   assert.equal(lines.at(-1), 'queue: 1 pending, 1 blocked');
 });
 
+test('status --kind uses the explicit filter rather than the worker kind', t => {
+  const root = tmpdir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { dbPath, idA, idB } = seededQueue(root);
+  const env = { AGENTQ_KIND: 'github_issue' };
+  const spec = runCli(dbPath, ['status', '--kind', 'spec', '--json'], env);
+  assert.equal(spec.exitCode, 0, spec.stderr);
+  assert.deepEqual(JSON.parse(spec.stdout).map(row => row.id), [idA, idB]);
+  const other = runCli(dbPath, ['status', '--kind', 'github_issue', '--json'], env);
+  assert.equal(other.exitCode, 0, other.stderr);
+  assert.deepEqual(JSON.parse(other.stdout), []);
+});
+
 test('a bad --status errors listing the valid values', () => {
   const root = tmpdir();
   const { dbPath } = seededQueue(root);

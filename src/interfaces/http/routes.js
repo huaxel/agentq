@@ -10,6 +10,9 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
 const dbModule = require('../../queue/db.js');
+const { queryReviewInbox } = require('../../queue/review-inbox.js');
+const { reviewAttribution, REVIEWABLE_STATUSES } = require('../../core/review-attribution.js');
+const { REVIEW_VERDICTS } = require('../../core/track-record.js');
 const { classifyOutcome } = require('../../core/path-health.js');
 const DASHBOARD_HTML = require('./dashboard-html.js');
 const { fetchTaskInputAsync } = require('../../core/task-input.js');
@@ -400,6 +403,10 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
       return await handleGetTask(res, db, id);
     }
 
+    if (/^\/api\/tasks\/[a-f0-9-]+\/review$/.test(pathname) && req.method === 'POST') {
+      return await handleReviewTask(req, res, db, pathname.split('/')[3]);
+    }
+
     if (pathname.match(/^\/api\/tasks\/[a-f0-9-]+\/result$/) && req.method === 'POST') {
       const id = pathname.split('/')[3];
       return await handleCompleteTask(req, res, db, id);
@@ -467,6 +474,10 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
         ? dbModule.getProviderUtilization(db, provider, model)
         : dbModule.listUtilization(db);
       return sendJson(res, util);
+    }
+
+    if (pathname === '/api/reviews/inbox' && req.method === 'GET') {
+      return sendJson(res, queryReviewInbox(db, boundedQueryInt(params, 'limit', 20, 100, 1)));
     }
 
     // --- Approval routes ---
@@ -655,7 +666,43 @@ function handleGetTask(res, db, id) {
   const task = dbModule.getTask(db, id);
   if (!task) return sendError(res, 'Task not found', 404);
   const events = dbModule.listTaskEvents(db, id);
-  sendJson(res, { ...publicTask(task), events });
+  sendJson(res, { ...publicTask(task), events, review_offer: reviewOffer(db, task, events) });
+}
+
+// A revision, not a credential. Bind the write to the displayed task row and
+// latest immutable event, including requeues which may reset attempt counts.
+function reviewOffer(db, task, events) {
+  if (!REVIEWABLE_STATUSES.includes(task.status) || db.prepare('SELECT 1 FROM reviews WHERE task_id=? LIMIT 1').get(task.id)) return null;
+  let attribution;
+  try { attribution = reviewAttribution(task, events); } catch { return null; }
+  const revision = crypto.createHash('sha256').update(JSON.stringify([task, events.at(-1)?.id])).digest('hex');
+  return { ...attribution, revision };
+}
+
+async function handleReviewTask(req, res, db, id) {
+  const body = await jsonObjectBody(req);
+  if (Object.keys(body).some(k => !['revision', 'verdict', 'note'].includes(k)) ||
+      !REVIEW_VERDICTS.includes(body.verdict) || typeof body.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision) ||
+      (body.note !== undefined && (typeof body.note !== 'string' || body.note.length > 2000))) {
+    return sendError(res, 'Expected a revision, a review verdict and an optional note (max 2000 characters)', 400);
+  }
+  db.exec('BEGIN IMMEDIATE');
+  let review;
+  try {
+    const task = dbModule.getTask(db, id);
+    if (!task) throw Object.assign(new Error('Task not found'), { statusCode: 404 });
+    const offer = reviewOffer(db, task, dbModule.listTaskEvents(db, id));
+    if (!offer || offer.revision !== body.revision) {
+      throw Object.assign(new Error('Task changed, already reviewed, or not reviewable. Inspect it again.'), { statusCode: 409 });
+    }
+    review = dbModule.addReview(db, { taskId: id, model: offer.model, tier: offer.tier,
+      verdict: body.verdict, note: body.note, reviewer: 'dashboard' });
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  return sendJson(res, review, 201);
 }
 
 function handleListTasks(req, res, db, params) {

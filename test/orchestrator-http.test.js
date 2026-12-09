@@ -776,6 +776,18 @@ test('POST /api/workers/:id/heartbeat updates last_seen', async () => {
   } finally { await closeServer({ server, db }); }
 });
 
+test('HTTP review inbox lists oldest unreviewed completions with summary fields only', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const insert = db.prepare("INSERT INTO tasks(id, repo, status, created_at, finished_at, prompt) VALUES (?, 'repo', 'failed', '2026-01-01', ?, 'private prompt')");
+    for (const [id, day] of [['aaaaaa', '01'], ['bbbbbb', '02'], ['cccccc', '03']]) insert.run(id, `2026-01-${day}`);
+    require('../src/queue/db.js').addReview(db, { taskId: 'aaaaaa', model: 'm', tier: 'small', verdict: 'accepted' });
+    const res = await fetchJSON('/api/reviews/inbox?limit=1', { port });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.data, [{ id: 'bbbbbb', repo: 'repo', status: 'failed', finished_at: '2026-01-02' }]);
+  } finally { await closeServer({ server, db }); }
+});
+
 // --- Approval endpoints ---
 
 test('GET /api/tasks/pending-approvals returns unapproved tasks', async () => {
@@ -997,6 +1009,11 @@ test('AUTH_TOKEN, when set, gates both reads and the claim endpoint, not just PO
     // prompts/repo names; usage endpoints expose real spend).
     res = await fetchJSON('/api/tasks', { port });
     assert.equal(res.status, 401);
+
+    // The review surfaces are gated too: the inbox lists completed work and
+    // the verdict endpoint writes.
+    assert.equal((await fetchJSON('/api/reviews/inbox', { port })).status, 401);
+    assert.equal((await fetchJSON('/api/tasks/abcdef/review', { port, method: 'POST', body: {} })).status, 401);
 
     // Unauthenticated claim POST is rejected.
     res = await fetchJSON('/api/tasks/next', { port, method: 'POST' });
@@ -2794,5 +2811,78 @@ test('a heartbeat renews the claims it names and never renews by worker name', a
     });
     assert.equal(res.status, 400);
     assert.match(res.data.error, /task_id and claim_token/);
+  } finally { await closeServer({ server, db }); }
+});
+
+// --- Reviews: inbox, dashboard evidence, and the fenced verdict write ---
+
+test('dashboard inbox inspects the full ID and clears stale rows on refresh failure', async () => {
+  const node = () => ({ children: [], append(...xs) { this.children.push(...xs); }, replaceChildren() { this.children = []; } });
+  const list = node(), status = node(), button = node();
+  const inspected = [];
+  let ok = true;
+  const load = vm.runInNewContext(`(${DASHBOARD_HTML.slice(DASHBOARD_HTML.indexOf('async function loadReviewInbox('), DASHBOARD_HTML.indexOf('function filterTasks('))})`, {
+    document: { createElement: node, getElementById: id => id === 'reviewInboxList' ? list : status },
+    authFetch: async () => ({ ok, json: async () => [{ id: 'abcdef00-1234', repo: '<example>', status: 'failed' }] }),
+    showTaskDetail: id => inspected.push(id),
+  });
+  await load(button);
+  const [inspect, label] = list.children[0].children;
+  assert.match(label, /<example>/);
+  inspect.onclick();
+  assert.deepEqual(inspected, ['abcdef00-1234']);
+  ok = false;
+  await load(button);
+  assert.equal(list.children.length, 0);
+  assert.match(status.textContent, /Could not load/);
+  assert.equal(button.disabled, false);
+});
+
+test('dashboard completion evidence distinguishes reported verification from executor success', () => {
+  const start = DASHBOARD_HTML.indexOf('function completionText(');
+  const end = DASHBOARD_HTML.indexOf('async function showTaskDetail(', start);
+  const render = vm.runInNewContext(`(${DASHBOARD_HTML.slice(start, end)})`);
+  assert.match(render(null), /No completion report/);
+  assert.match(render('{'), /unreadable/);
+  assert.equal(render('{"exit":0}'), 'Executor exit: 0\nReported verified: not recorded');
+  assert.equal(render(JSON.stringify({ summary: '<example>', verified: 0, verification: {
+    command: 'npm test', exit_code: 0, artifact_unchanged: false,
+  }, branch: 'test-branch', log: 'test.log', completion_id: 'not-for-display' })),
+  'Worker summary: <example>\nReported verified: no\nVerification command: npm test\nVerification exit: 0\nArtifact unchanged during verification: no\nBranch: test-branch\nLog path: test.log');
+  assert.match(render({ verified: true, verification: {} }), /Reported verified: yes\nArtifact unchanged during verification: unknown/);
+  assert.ok(render({ summary: 'a'.repeat(10000) }).length < 2100);
+  assert.match(DASHBOARD_HTML, /getElementById\('completionEvidence'\)\.textContent = completionText\(data.result\)/);
+});
+
+test('dashboard verdict is attributed server-side and fenced against stale and duplicate writes', async () => {
+  const { server, db, port } = await makeTestServer();
+  const store = require('../src/queue/db.js');
+  try {
+    const task = store.createTask(db, { prompt: 'fixture', model: 'auto' });
+    const url = '/api/tasks/' + task.id;
+    const offer = async () => (await fetchJSON(url, { port })).data.review_offer;
+    const submit = (revision, extra = {}) => fetchJSON(url + '/review', { port, method: 'POST',
+      body: { revision, verdict: 'accepted-with-fixes', note: 'fixed fixture', ...extra } });
+    assert.equal(await offer(), null, 'pending');
+    db.prepare("UPDATE tasks SET status='failed' WHERE id=?").run(task.id);
+    assert.equal(await offer(), null, 'no concrete model');
+    store.createTaskEvent(db, task.id, 'model-chosen', { model: 'fixture/model', tier: 'small' });
+    const old = await offer();
+    assert.equal((await submit(old.revision, { model: 'not-the-model' })).status, 400);
+    assert.equal((await submit(old.revision, { verdict: 'bad' })).status, 400);
+    store.createTaskEvent(db, task.id, 'model-chosen', { model: 'fixture/second', tier: 'big' });
+    assert.equal((await submit(old.revision)).status, 409);
+    assert.deepEqual(store.listReviews(db), []);
+    const current = await offer();
+    const results = await Promise.all([submit(current.revision), submit(current.revision)]);
+    assert.deepEqual(results.map(r => r.status).sort(), [201, 409]);
+    const [review] = store.listReviews(db);
+    assert.equal(review.model, 'fixture/second');
+    assert.equal(review.tier, 'big');
+    assert.equal(review.verdict, 'accepted-with-fixes');
+    assert.equal(review.reviewer, 'dashboard');
+    assert.equal(store.getTask(db, task.id).status, 'failed');
+    assert.equal(await offer(), null);
+    assert.deepEqual((await fetchJSON('/api/reviews/inbox', { port })).data, []);
   } finally { await closeServer({ server, db }); }
 });

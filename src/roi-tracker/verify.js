@@ -78,25 +78,14 @@ if (coverageFailures.length) {
 }
 
 const TOL = 1e-4;
+const SCORE_FIELDS = ['capTax', 'capHobby', 'valTax', 'valHobby', 'minCost', 'bestPath', 'tierTax'];
+const VALUES_FIELDS = ['mtok', 'cost', 'perf', 'aver'];
 
-// Regenerate golden.json from the current registry/inputs, then verify. With
-// the xlsx gone, this is the documented way to re-freeze the snapshot after
-// deliberate input changes (new models, corrected benchmarks). Uses the same
-// xlsx-era effMults as the check itself, so the two always agree.
-function refreshGolden() {
-  const effMults = { local: 0, go: 10 / 60, codex: 1, claudemax: 1, openrouter: 1 };
-  const scored = buildScores(registryModels, config, effMults);
-  const values = buildValues(readJson(valuesPath), config.costBlend);
-  const golden = {
-    score: scored.map(r => ({
-      model: r.model, capTax: r.capTax ?? null, capHobby: r.capHobby ?? null,
-      valTax: r.valTax ?? null, valHobby: r.valHobby ?? null,
-      minCost: r.minCost ?? null, bestPath: r.bestPath ?? '', tierTax: r.tierTax ?? null,
-    })),
-    values: values.map(r => ({ model: r.model, mtok: r.mtok, cost: r.cost, perf: r.perf, aver: r.aver })),
-  };
-  fs.writeFileSync(goldenPath, JSON.stringify(golden, null, 2) + '\n');
-  console.log(`golden refreshed: ${golden.score.length} score rows, ${golden.values.length} values rows`);
+function goldenRows(rows, fields) {
+  return rows.map(row => Object.fromEntries([
+    ['model', row.model],
+    ...fields.map(field => [field, row[field] ?? (field === 'bestPath' ? '' : null)]),
+  ]));
 }
 
 function checkSection(label, golden, computed, fields) {
@@ -110,10 +99,13 @@ function checkSection(label, golden, computed, fields) {
       const want = g[f];
       if (want == null) continue;
       checks++;
-      if (typeof want === 'string') {
-        if (r[f] !== want) { fails++; failRows.push(`${g.model}.${f}: got ${r[f]} want ${want}`); }
-      } else if (Math.abs((r[f] ?? NaN) - want) > TOL) {
-        fails++; failRows.push(`${g.model}.${f}: got ${r[f]} want ${want}`);
+      const actual = r[f];
+      const matches = typeof want === 'string'
+        ? actual === want
+        : Number.isFinite(actual) && Math.abs(actual - want) <= TOL;
+      if (!matches) {
+        fails++;
+        failRows.push(`${g.model}.${f}: got ${actual} want ${want}`);
       }
     }
   }
@@ -122,46 +114,37 @@ function checkSection(label, golden, computed, fields) {
   return fails;
 }
 
-let fails = 0;
-
-if (process.argv.includes('--refresh')) {
-  refreshGolden();
+const refresh = process.argv.includes('--refresh');
+let golden = refresh ? null : readJson(goldenPath);
+if (!refresh && (!Array.isArray(golden?.score) || !Array.isArray(golden?.values) ||
+  (!golden.score.length && !golden.values.length))) {
+  console.error('verify: golden.json must contain score and values arrays with at least one entry');
+  process.exit(1);
 }
 
-// Re-read golden after a refresh so the check runs against the new snapshot.
-const golden = readJson(goldenPath);
+// Score only the frozen model set unless refreshing. New registry rows would
+// change the normalization context and invalidate unrelated cells.
+const goldenModels = refresh ? null : new Set([...golden.score, ...golden.values].map(row => row.model));
+const registry = goldenModels ? registryModels.filter(row => goldenModels.has(row.model)) : registryModels;
 
-// The golden froze the spreadsheet's computed cells for the model set that
-// existed at export time. min-max normalization in score.js is global across
-// whatever rows are passed in, so scoring the LIVE registry (which grows as
-// new models are researched) would shift every normalized subindex and flag
-// every cell. Score the golden's own model subset instead: same rows, same
-// normalization context, same cells — the check stays a pure formula-fidelity
-// probe while the registry grows freely. A model that disappears from the
-// registry is still reported as MISSING.
-const goldenModelSet = new Set([
-  ...golden.score.map(r => r.model),
-  ...golden.values.map(r => r.model),
-]);
-const registry = registryModels
-  .filter(m => goldenModelSet.has(m.model));
-
-// Score v2 — uses the Eff. mults live in the xlsx when golden was exported
-// (Go's $60 wallet -> 10/60; other wallets/metered default to 1).
+// Multipliers from the spreadsheet at export time.
 const effMults = { local: 0, go: 10 / 60, codex: 1, claudemax: 1, openrouter: 1 };
 const scored = buildScores(registry, config, effMults);
 const values = buildValues(readJson(valuesPath), config.costBlend);
 
-// Fail-fast: if golden data is empty/null the check vacuously passes.
-// That gives false confidence — a regressed pipeline would still show
-// "0 mismatch". Refuse to run when there's nothing to verify against.
-if (!golden.score?.length && !golden.values?.length) {
-  console.error('verify: golden.json has no score entries and no values entries — cannot verify');
-  process.exit(1);
+if (refresh) {
+  if (!scored.length && !values.length) {
+    console.error('verify: no results to freeze — keeping the previous snapshot');
+    process.exit(1);
+  }
+  fs.writeFileSync(goldenPath, JSON.stringify({
+    score: goldenRows(scored, SCORE_FIELDS),
+    values: goldenRows(values, VALUES_FIELDS),
+  }, null, 2) + '\n');
+  golden = readJson(goldenPath);
+  console.log(`golden refreshed: ${golden.score.length} score rows, ${golden.values.length} values rows`);
 }
 
-fails += checkSection('Score v2', golden.score, scored,
-  ['capTax', 'capHobby', 'valTax', 'valHobby', 'minCost', 'bestPath', 'tierTax']);
-fails += checkSection('Values  ', golden.values, values, ['mtok', 'cost', 'perf', 'aver']);
-
+const fails = checkSection('Score v2', golden.score, scored, SCORE_FIELDS)
+  + checkSection('Values  ', golden.values, values, VALUES_FIELDS);
 process.exit(fails ? 1 : 0);

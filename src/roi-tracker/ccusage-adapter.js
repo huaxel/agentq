@@ -13,33 +13,7 @@
  * may not price every model Claude Code touches.
  */
 
-const { runCcusageJson, runCcusageJsonAsync } = require('../lib/ccusage-runner.js');
-
-// ccusage accepts YYYY-MM-DD or YYYYMMDD; normalize to the latter to be safe.
-function toCcusageDate(since) {
-  return String(since).replace(/-/g, '');
-}
-
-function dailyArgs(since) {
-  // Live pricing makes ccusage fetch current prices from OpenRouter/models.dev
-  // for every model (~20s for 37 models). Since we collect fresh pricing via
-  // collect/pricing.js and the pipeline uses that for ROI scoring, ccusage's
-  // live pricing is redundant. Default to offline for ~10× speedup; set
-  // CCUSAGE_OFFLINE=0 to force live pricing if needed.
-  const args = ['daily', '--json'];
-  const offline = process.env.CCUSAGE_OFFLINE ?? '1';
-  if (offline === '1') args.push('--offline');
-  if (since) args.push('--since', toCcusageDate(since));
-  return args;
-}
-
-function runCcusage(since) {
-  return runCcusageJson(dailyArgs(since));
-}
-
-function runCcusageAsync(since) {
-  return runCcusageJsonAsync(dailyArgs(since));
-}
+const { ccusageJsonArgs, runCcusageJson, runCcusageJsonAsync } = require('../lib/ccusage-runner.js');
 
 /**
  * Parse an already-loaded ccusage JSON object (e.g. from a saved
@@ -58,15 +32,16 @@ function parseCcusageJson(json) {
 
     for (const m of day.modelBreakdowns || []) {
       // Skip ccusage's synthetic rollups if any sneak through.
-      if (!m.modelName || m.modelName === 'unknown') continue;
+      const model = m.modelName || m.model;
+      if (!model || model === 'unknown') continue;
       records.push({
         date,
-        model: m.modelName,
+        model,
         agent,
         inputTokens: m.inputTokens || 0,
         outputTokens: m.outputTokens || 0,
         cacheReadTokens: m.cacheReadTokens || 0,
-        cacheWriteTokens: m.cacheCreationTokens || 0,
+        cacheWriteTokens: (m.cacheCreationTokens ?? m.cacheWriteTokens) || 0,
         cost: m.cost || 0,
       });
     }
@@ -84,7 +59,7 @@ function parseCcusageJson(json) {
 function getCcusageUsage(since) {
   let json;
   try {
-    json = runCcusage(since);
+    json = runCcusageJson(ccusageJsonArgs('daily', since));
   } catch (err) {
     return { available: false, records: [], error: err.message };
   }
@@ -95,7 +70,7 @@ function getCcusageUsage(since) {
 async function getCcusageUsageAsync(since) {
   let json;
   try {
-    json = await runCcusageAsync(since);
+    json = await runCcusageJsonAsync(ccusageJsonArgs('daily', since));
   } catch (err) {
     return { available: false, records: [], error: err.message };
   }

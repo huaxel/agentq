@@ -6,6 +6,7 @@
  *
  * The queue-specific bits live behind a JobSink:
  *   sink.claim(job, { model })
+ *   sink.recordExecutorLaunch?(job, { attemptId, resultPath, executorStartedAt })
  *   sink.finish(job, result)
  *   sink.recover(job)
  *   sink.requeue(job, { auto, retryCount })
@@ -801,6 +802,11 @@ async function runOnce(job, options, source, preclaimed = null, attemptState = n
     // Everything the executor writes must be newer than this, and owned by this
     // user; a pre-existing or foreign file is never accepted.
     const executorStartedAt = Date.now();
+    // Opt-in sinks must acknowledge the launch coordinates before the child
+    // can produce effects. A recorded intent alone does not prove it ran.
+    if (sink.recordExecutorLaunch) {
+      await sink.recordExecutorLaunch(job, { attemptId, resultPath, executorStartedAt });
+    }
     const result = await runAsync(command, args, {
       cwd: runCwd,
       env,

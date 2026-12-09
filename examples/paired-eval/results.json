@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "manifestSha256": "45a3949ae7eeb60e4781588bb23e063cd9152211ae713116af8bc720ecfee86f",
+  "runs": [
+    {
+      "caseId": "export-flag",
+      "arm": "baseline",
+      "verdict": "accepted",
+      "recordedUsdMicros": 800000,
+      "reviewerSeconds": 120
+    },
+    {
+      "caseId": "export-flag",
+      "arm": "candidate",
+      "verdict": "accepted-with-fixes",
+      "recordedUsdMicros": 200000,
+      "reviewerSeconds": 480
+    },
+    {
+      "caseId": "empty-export",
+      "arm": "baseline",
+      "verdict": "accepted",
+      "recordedUsdMicros": 500000,
+      "reviewerSeconds": 120
+    },
+    {
+      "caseId": "empty-export",
+      "arm": "candidate",
+      "verdict": "accepted",
+      "recordedUsdMicros": 100000,
+      "reviewerSeconds": 120
+    },
+    {
+      "caseId": "date-format",
+      "arm": "baseline",
+      "verdict": "accepted",
+      "recordedUsdMicros": 300000,
+      "reviewerSeconds": 60
+    }
+  ]
+}

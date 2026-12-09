@@ -808,7 +808,7 @@ test('bin/agentq-mcp.js --allow-write exposes the write tools and completes a cl
 
     assert.deepEqual(list.result.tools.map((entry) => entry.name), [
       'capacity_overview', 'list_models', 'recommend_model', 'recommend_for_task', 'path_gaps',
-      'track_records', 'list_tasks', 'get_task', 'dispatch_status',
+      'track_records', 'review_costs', 'review_inbox', 'list_tasks', 'get_task', 'dispatch_status',
       'enqueue_task', 'claim_task', 'complete_task', 'review_task', 'dispatch_task',
     ]);
 

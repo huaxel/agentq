@@ -21,6 +21,9 @@ const { REVIEW_TIERS, REVIEW_VERDICTS, trackRecordStats } = require('../../core/
 const { refreshQuotaIfStale } = require('../../lib/quota-refresh.js');
 const { DEFAULT_TIER, normalizeTier, summarizeRejections } = require('../../core/auto-model.js');
 const { isSqliteBusy } = require('../../queue/db-helpers.js');
+const { REVIEWABLE_STATUSES, reviewAttribution } = require('../../core/review-attribution.js');
+const { reviewInbox } = require('../../queue/review-inbox.js');
+const { reviewCosts } = require('../../queue/review-costs.js');
 const { showTask } = require('../../queue/task-detail.js');
 const {
   localWorkerIdError,
@@ -65,10 +68,12 @@ function usage() {
   node bin/agentq.js [global opts] recover [--max-age-min N] [--json]
   node bin/agentq.js [global opts] prune [--force] [--json]
   node bin/agentq.js [global opts] pick [--tier small|medium|big] [--quota PATH] [--threshold N] [--private] [--json]
-  node bin/agentq.js [global opts] review add --model ID --tier T --verdict V [--task ID] [--note TEXT] [--reviewer NAME] [--json]
+  node bin/agentq.js [global opts] review add (--task ID [--tier T] | --model ID --tier T) --verdict V [--note TEXT] [--reviewer NAME] [--json]
   node bin/agentq.js [global opts] review amend --id N [--verdict V] [--tier T] [--note TEXT] [--json]
+  node bin/agentq.js [global opts] review inbox [--limit N] [--json]
   node bin/agentq.js [global opts] review list [--model ID] [--json]
   node bin/agentq.js [global opts] review stats [--json]
+  node bin/agentq.js [global opts] review costs [--json]  Recorded USD per accepted task
   node bin/agentq.js [global opts] paths gaps [--json]
   node bin/agentq.js [global opts] status [--active | --status S] [--kind K] [--limit N] [--json]
   node bin/agentq.js [global opts] show --id ID [--json]
@@ -141,8 +146,8 @@ function usage() {
   Track records (outcome reviews):
     agentq review add        Record what a model produced: --tier small|medium|big,
                              --verdict accepted|accepted-with-fixes|rejected.
-                             --model must be a known runnable; --task is optional
-                             (work outside the queue has no task id).
+                             For --task, use its recorded model and tier (tier may be overridden).
+                             Off-queue reviews require a known --model and --tier.
     agentq review list       Reviews, newest first (--model to filter).
     agentq review amend      Correct a review (by --id): --verdict, --tier and/or
                              --note, at least one. Model, task and reviewer are
@@ -258,7 +263,7 @@ function parseArgs(argv) {
     else if (flag === '--max-age-min' || flag === '--max-age') options.maxAge = Number(needValue(args, flag));
     else if (flag === '--status') options.status = needValue(args, flag);
     else if (flag === '--active') options.active = true;
-    else if (flag === '--kind') { options.kind = needValue(args, flag); options.kindExplicit = true; }
+    else if (flag === '--kind') options.statusKind = needValue(args, flag);
     else if (flag === '--limit') options.limit = Number(needValue(args, flag));
     else if (flag === '--workflow') options.workflow = true;
     else if (flag === '--workflow-name') options.workflowName = needValue(args, flag);
@@ -612,10 +617,9 @@ function commandStatus(source, options) {
       `invalid --status ${options.status}: expected one of ${STATUS_VALUES.join(', ')}`,
     );
   }
-  // `--kind` only filters when the user passes it; the local source otherwise
-  // defaults `options.kind` to the global kind, which must not become a filter.
   const statusFilter = options.status != null ? options.status : null;
-  const kindFilter = options.kindExplicit ? options.kind : null;
+  // The worker's global kind controls dispatch, not which rows status shows.
+  const kindFilter = options.statusKind ?? null;
   const activeFilter = Boolean(options.active);
   if (options.limit != null && !(Number.isInteger(options.limit) && options.limit > 0)) {
     throw new Error('--limit must be a positive integer');
@@ -822,37 +826,73 @@ function commandReview(global, options) {
   if (options.action === 'amend') return commandReviewAmend(global, options);
   if (options.action === 'list') return commandReviewList(global, options);
   if (options.action === 'stats') return commandReviewStats(global, options);
-  throw new Error(`unknown review command: ${options.action ?? '(none)'} (expected add, amend, list or stats)`);
+  if (options.action === 'inbox') {
+    const rows = reviewInbox(global.db, options.limit);
+    if (options.json) print(rows, true);
+    else if (!rows.length) process.stdout.write('No finished tasks awaiting review.\n');
+    else for (const row of rows) {
+      process.stdout.write(`${row.id}  ${row.status}  ${row.finished_at ?? '(no finish time)'}  ${row.repo ?? '(no repo)'}\n`);
+    }
+    return 0;
+  }
+  if (options.action === 'costs') {
+    const report = reviewCosts(global.db);
+    if (options.json) print(report, true);
+    else {
+      for (const [status, { reviewed, finished }] of Object.entries(report.coverage)) {
+        process.stdout.write(`Review coverage (${status}): ${reviewed}/${finished} tasks\n`);
+      }
+      if (!report.rows.length) process.stdout.write('No priced, unambiguous reviewed tasks.\n');
+      for (const r of report.rows) {
+        const rate = r.usdPerAccepted === null ? 'n/a' : `$${r.usdPerAccepted.toFixed(4)}`;
+        process.stdout.write(`${r.model} ${r.tier} ${r.repo ?? '(no repo)'}: ${rate}/accepted (${r.accepted}/${r.tasks} accepted; $${r.recordedUsd.toFixed(4)} recorded)\n`);
+      }
+      for (const [reason, n] of Object.entries(report.excludedReviews)) process.stdout.write(`excluded ${reason}: ${n} reviews\n`);
+    }
+    return 0;
+  }
+  throw new Error(`unknown review command: ${options.action ?? '(none)'} (expected add, amend, list, inbox, stats or costs)`);
 }
 
 function commandReviewAdd(global, options) {
-  if (!options.model) throw new Error('review add requires --model');
-  if (!options.tier) throw new Error(`review add requires --tier (${REVIEW_TIERS.join('|')})`);
+  if (options.task == null && !options.model) throw new Error('review add requires --model');
+  if (options.task == null && !options.tier) throw new Error(`review add requires --tier (${REVIEW_TIERS.join('|')})`);
   if (!options.verdict) throw new Error(`review add requires --verdict (${REVIEW_VERDICTS.join('|')})`);
-  if (!REVIEW_TIERS.includes(options.tier)) {
+  if (options.tier != null && !REVIEW_TIERS.includes(options.tier)) {
     throw new Error(`unknown tier: ${options.tier} (expected ${REVIEW_TIERS.join('|')})`);
   }
   if (!REVIEW_VERDICTS.includes(options.verdict)) {
     throw new Error(`unknown verdict: ${options.verdict} (expected ${REVIEW_VERDICTS.join('|')})`);
   }
-  // A review names a runnable: the record is keyed by the runnable's model key,
-  // so an id nothing can run would never be routed and never count.
-  const { runnablesPath } = resolvePaths({});
-  const runnables = loadRunnables(runnablesPath);
-  if (!runnables.some((runnable) => runnable.id === options.model)) {
-    throw new Error(`unknown model: ${options.model} (not a runnable; see ${runnablesPath})`);
+  let { model, tier } = options;
+  if (options.task == null) {
+    const { runnablesPath } = resolvePaths({});
+    if (!loadRunnables(runnablesPath).some(runnable => runnable.id === model)) {
+      throw new Error(`unknown model: ${model} (not a runnable; see ${runnablesPath})`);
+    }
   }
-  const { addReview } = require('../../queue/db.js');
+  const { addReview, resolveTaskId, getTask, listTaskEvents } = require('../../queue/db.js');
   const db = openQueueDb(global.db);
   try {
+    // Keep a requeue or new claim from changing the attribution between lookup and insert.
+    db.exec('BEGIN IMMEDIATE');
+    const taskId = options.task == null ? null : resolveTaskId(db, options.task);
+    if (taskId !== null) {
+      const task = getTask(db, taskId);
+      if (!REVIEWABLE_STATUSES.includes(task.status)) throw new Error(`task ${taskId} is ${task.status}: only a succeeded or failed task has an outcome to review`);
+      const attribution = reviewAttribution(task, listTaskEvents(db, taskId), tier);
+      if (model != null && model !== attribution.model) throw new Error(`--model ${model} disagrees with recorded model ${attribution.model}`);
+      ({ model, tier } = attribution);
+    }
     const review = addReview(db, {
-      model: options.model,
-      tier: options.tier,
+      model,
+      tier,
       verdict: options.verdict,
-      taskId: options.task ?? null,
+      taskId,
       note: options.note ?? null,
       reviewer: options.reviewer ?? null,
     });
+    db.exec('COMMIT');
     if (options.json) {
       print({ status: 'recorded', review }, true);
     } else {

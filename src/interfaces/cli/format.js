@@ -223,7 +223,7 @@ function formatOptionsTable(options = [], { title = 'options' } = {}) {
  * `—` is out of reach), and `unlock` says whether this record would make an
  * unscored model at this tier eligible.
  *
- * @param {{ count: number, records: Array<{ model: string, tier: string, n: number, accepted: number, withFixes: number, rejected: number, rate: number, lowerBound: number, needed?: number|null }> }} [stats]
+ * @param {{ count: number, records: Array<{ model: string, tier: string, n: number, accepted: number, withFixes: number, rejected: number, rate: number, lowerBound: number, upperBound?: number, needed?: number|null }> }} [stats]
  * @param {{ minReviews?: number, minLowerBound?: number }} [policy]
  * @returns {string}
  */

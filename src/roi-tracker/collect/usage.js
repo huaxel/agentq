@@ -13,6 +13,7 @@
 const fs = require('fs');
 const { getCcusageUsage, getCcusageUsageAsync } = require('../ccusage-adapter.js');
 const { modelKey } = require('../../lib/model-key.js');
+const { addTokenCounts } = require('../usage-tokens.js');
 const { parseSinceArg: parseSince } = require('../../lib/since.js');
 
 const { homeDataPath } = require('../../lib/home.js');
@@ -22,18 +23,9 @@ function aggregateRecords(records) {
   let total = 0;
   for (const r of records) {
     const key = modelKey(r.model);
-    const inp = r.inputTokens || 0;
-    const out = r.outputTokens || 0;
-    const cr = r.cacheReadTokens || 0;
-    const cw = r.cacheWriteTokens || 0;
-    const tokens = inp + out + cr + cw;
     const m = (models[key] ??= { model: r.model, cost: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, days: new Set() });
     m.cost += r.cost || 0;
-    m.tokens += tokens;
-    m.inputTokens += inp;
-    m.outputTokens += out;
-    m.cacheReadTokens += cr;
-    m.cacheWriteTokens += cw;
+    addTokenCounts(m, r);
     m.days.add(r.date);
     total += r.cost || 0;
   }

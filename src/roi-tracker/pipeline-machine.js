@@ -5,11 +5,14 @@
  * authority/precedence rules that prevent double counting across sources.
  */
 
-const fs = require('node:fs');
-const path = require('node:path');
+const { join } = require('node:path');
+const { listUsageBundles, readUsageBundle } = require('./usage-bundle.js');
+const { tokenCost } = require('./token-cost.js');
+const { preferProviderUsage } = require('./usage-coverage.js');
+const { tokensOf, addTokenCounts } = require('./usage-tokens.js');
 const { modelKey } = require('../lib/model-key.js');
 const { homeDataPath, homeLoad, homeLoadOptional, loadRoiConfig } = require('../lib/home.js');
-const { parseDate8, date8, round2 } = require('./pipeline-util.js');
+const { round2 } = require('./pipeline-util.js');
 
 const load = homeLoad;
 const loadOptional = homeLoadOptional;
@@ -28,59 +31,20 @@ function isLegacyCursorAggregate(record, isTokscale) {
 function mergeUsageModel(into, key, u) {
   const k = modelKey(key);
   const m = (into[k] ??= { model: u.model || key, cost: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
-  // Accumulate raw; rounding per-merge compounds error across many bundles.
-  // Cost is rounded once at the display boundary (usageShape / usage.total).
-  m.cost += u.cost || 0;
-  m.tokens += u.tokens || 0;
-  m.inputTokens += u.inputTokens || 0;
-  m.outputTokens += u.outputTokens || 0;
-  m.cacheReadTokens += u.cacheReadTokens || 0;
-  m.cacheWriteTokens += u.cacheWriteTokens || 0;
+  addUsageTotals(m, u);
+}
+
+// Accumulate raw; round only at the display boundary.
+function addUsageTotals(target, row, cost = row.cost || 0) {
+  target.cost += cost;
+  addTokenCounts(target, row, row.tokens || 0);
+  return target;
 }
 
 function normalizeUsageByModel(raw) {
   const usageByModel = {};
   for (const [k, u] of Object.entries(raw || {})) mergeUsageModel(usageByModel, k, u);
   return usageByModel;
-}
-
-function isPlainObject(value) {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-function hasInvalidUsageNumbers(record) {
-  return ['cost', 'tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
-    .some(field => record[field] != null && !Number.isFinite(record[field]));
-}
-
-function bundleShapeError(bundle) {
-  for (const field of ['valueRun', 'usageByModel']) {
-    if (bundle[field] != null && !isPlainObject(bundle[field])) return `${field} must be an object`;
-  }
-  for (const field of ['usageRecords', 'providerUsageRecords']) {
-    if (bundle[field] != null && !Array.isArray(bundle[field])) return `${field} must be an array`;
-    if (Array.isArray(bundle[field]) && bundle[field].some(record => !isPlainObject(record))) {
-      return `${field} must contain only objects`;
-    }
-  }
-  if (isPlainObject(bundle.usageByModel) && Object.values(bundle.usageByModel).some(row => !isPlainObject(row))) {
-    return 'usageByModel must contain only objects';
-  }
-  if (isPlainObject(bundle.usageByModel) && Object.values(bundle.usageByModel).some(hasInvalidUsageNumbers)) {
-    return 'usageByModel contains a non-finite numeric field';
-  }
-  for (const field of ['usageRecords', 'providerUsageRecords']) {
-    if (Array.isArray(bundle[field]) && bundle[field].some(record => typeof record.model !== 'string' || !record.model)) {
-      return `${field} contains a record without a model`;
-    }
-    if (Array.isArray(bundle[field]) && bundle[field].some(hasInvalidUsageNumbers)) {
-      return `${field} contains a non-finite numeric field`;
-    }
-  }
-  if (isPlainObject(bundle.valueRun) && Object.values(bundle.valueRun).some(value => !Number.isFinite(value))) {
-    return 'valueRun must contain only finite numbers';
-  }
-  return null;
 }
 
 function countRecordIds(target, records, seen) {
@@ -101,12 +65,11 @@ function incrementCount(target, key) {
   Object.defineProperty(target, safeKey, { value, writable: true, enumerable: true, configurable: true });
 }
 
-function readMachineData(dir) {
+function readMachineData(dir, { config, pricing = loadOptional('data/pricing.json') } = {}) {
   // Overridable so tests can point at a temp usage-imports dir; the default is
   // the one in AGENTQ_HOME.
   dir = dir || homeDataPath('usage-imports');
-  let files = [];
-  try { files = fs.readdirSync(dir).filter(f => f.endsWith('.json')); } catch { /* none */ }
+  const files = listUsageBundles(dir);
 
   if (!files.length) {
     const valueRunData = loadOptional('data/value-run.json');
@@ -152,26 +115,21 @@ function readMachineData(dir) {
   const seenUsageRecordIds = new Set();
   const seenProviderRecordIds = new Set();
   // Pricing for zero-cost providerUsageRecords
-  const __pricingModels = loadOptional('data/pricing.json')?.models || {};
-  const __config = loadRoiConfig();
-  const __aliases = __config.modelPriceAliases || {};
-  const __priceOverrides = __config.priceOverrides || {};
-  function recomputeCost(model, inp, out, cr, cw) {
-    // Exact-key price overrides win — covers models not exposed by
-    // models.dev/OpenRouter (e.g. Fireworks router keys).
-    const ov = __priceOverrides[model] || __priceOverrides[model.toLowerCase()];
-    if (ov) {
-      return ((inp || 0) * (ov.input || 0) + (out || 0) * (ov.output || 0) + (cr || 0) * (ov.cache || ov.input || 0) + (cw || 0) * (ov.input || 0)) / 1e6;
-    }
-    for (const c of [model, model.replace(/^[^/]+\//, '')]) {
-      const cl = c.toLowerCase().replace(/\./g, '-');
-      const alias = Object.entries(__aliases).find(([k]) => k.toLowerCase() === cl || k.toLowerCase() === c.toLowerCase())?.[1];
-      const key = alias || c;
-      const pd = __pricingModels[key];
-      if (!pd) continue;
-      const p = pd.openrouter || pd.opencode;
-      if (!p) continue;
-      return ((inp || 0) * (p.input || 0) + (out || 0) * (p.output || 0) + (cr || 0) * (p.cache || p.input || 0) + (cw || 0) * (p.input || 0)) / 1e6;
+  const pricingModels = pricing?.models || {};
+  const { modelPriceAliases = {}, priceOverrides = {} } = config ?? loadRoiConfig();
+  const aliases = Object.entries(modelPriceAliases || {});
+  function recomputeCost(usage) {
+    // Exact-key overrides cover models not exposed by pricing feeds.
+    const { model } = usage;
+    const override = priceOverrides?.[model] || priceOverrides?.[model.toLowerCase()];
+    if (override) return tokenCost(usage, override);
+    for (const candidate of [model, model.replace(/^[^/]+\//, '')]) {
+      const lower = candidate.toLowerCase();
+      const dotted = lower.replace(/\./g, '-');
+      const alias = aliases.find(([key]) => key.toLowerCase() === dotted || key.toLowerCase() === lower)?.[1];
+      const pricing = pricingModels[alias || candidate];
+      const price = pricing?.openrouter || pricing?.opencode;
+      if (price) return tokenCost(usage, price);
     }
     return 0;
   }
@@ -179,20 +137,9 @@ function readMachineData(dir) {
   for (const f of files) {
     let d;
     try {
-      d = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      d = readUsageBundle(join(dir, f));
     } catch (err) {
-      reconciliation.errors.push({ file: f, error: `invalid JSON: ${err.message}` });
-      reconciliation.skippedBundleCount += 1;
-      continue;
-    }
-    if (!isPlainObject(d)) {
-      reconciliation.errors.push({ file: f, error: 'bundle must contain a JSON object' });
-      reconciliation.skippedBundleCount += 1;
-      continue;
-    }
-    const shapeError = bundleShapeError(d);
-    if (shapeError) {
-      reconciliation.errors.push({ file: f, error: shapeError });
+      reconciliation.errors.push({ file: f, error: err.message });
       reconciliation.skippedBundleCount += 1;
       continue;
     }
@@ -220,9 +167,13 @@ function readMachineData(dir) {
     // main tokscale scan already includes the Cursor client, so discard those
     // legacy duplicates at import time.
     const isTokscale = d.providerUsageSource === 'tokscale';
-    const providerRecords = (d.providerUsageRecords || []).filter(r =>
-      !isLegacyCursorAggregate(r, isTokscale)
-    );
+    const providerRecords = (d.providerUsageRecords || [])
+      .filter(record => !isLegacyCursorAggregate(record, isTokscale))
+      .map(record => ({
+        record,
+        // Stale bundles can have zero-cost rows that current prices cover.
+        cost: record.cost || recomputeCost(record),
+      }));
 
     // Priced provider-records (pi/Claude scanners) are the AUTHORITATIVE
     // per-model cost for non-tokscale bundles: each session's logged cost or
@@ -233,87 +184,48 @@ function readMachineData(dir) {
     // gap-fill.
     const providerCoverage = new Map();
     if (!isTokscale) {
-      for (const r of providerRecords) {
-        // A provider record with zero cost is not authoritative when pricing
-        // failed or the model is new: ccusage may still have valid usage for
-        // the same model. Treat token-priced records as authoritative too.
-        const priced = (r.cost || 0) || recomputeCost(
-          r.model,
-          r.inputTokens,
-          r.outputTokens,
-          r.cacheReadTokens,
-          r.cacheWriteTokens,
-        );
-        if (priced <= 0) continue;
+      for (const { record: r, cost } of providerRecords) {
+        if (cost <= 0) continue;
         const key = modelKey(r.model);
         let coverage = providerCoverage.get(key);
         if (!coverage) {
           coverage = { cost: 0, tokens: 0 };
           providerCoverage.set(key, coverage);
         }
-        coverage.cost += priced;
+        coverage.cost += cost;
         coverage.tokens += r.tokens || 0;
       }
     }
 
-    // A provider scan can cover only one source while ccusage aggregates more
-    // agents for the same model. In that case, model-level provider authority
-    // would discard the extra usage. Prefer the source with materially greater
-    // token coverage; when coverage is comparable, provider cost remains the
-    // authority. This still prevents additive double counting.
     const usageAuthorityKeys = new Set();
-    const providerAuthorityKeys = new Set();
     for (const [k, u] of Object.entries(d.usageByModel || {})) {
       const key = modelKey(k);
       const coverage = providerCoverage.get(key);
-      const usageTokens = u.tokens || ((u.inputTokens || 0) + (u.outputTokens || 0) + (u.cacheReadTokens || 0) + (u.cacheWriteTokens || 0));
-      if (!isTokscale && coverage?.cost > 0 && usageTokens > 0 && coverage.tokens < usageTokens * 0.95 && (u.cost || 0) > 0) {
-        usageAuthorityKeys.add(key);
-      } else if (!isTokscale && coverage?.cost > 0) {
-        providerAuthorityKeys.add(key);
-      }
-      // tokscale bundles merge usageByModel as-is.
-      if (isTokscale || usageAuthorityKeys.has(key) || !providerAuthorityKeys.has(key)) {
-        mergeUsageModel(usageByModel, k, u);
-      }
+      const preferProvider = preferProviderUsage({ cost: u.cost, tokens: u.tokens || tokensOf(u) }, coverage);
+      if (!preferProvider && coverage?.cost > 0) usageAuthorityKeys.add(key);
+      // Without competing provider coverage (including Tokscale), keep usage.
+      if (!preferProvider || usageAuthorityKeys.has(key)) mergeUsageModel(usageByModel, k, u);
     }
 
-    for (const r of providerRecords) {
+    for (const { record: r, cost } of providerRecords) {
       // Skip date-less records for the per-date Strategy A path — a null date
       // would inflate totalAll while never matching totalDateRanged, silently
       // skewing the ratio. They still merge into per-model/per-path totals
       // below (tokscale provider records are date-less: no per-day JSON).
-      if (r.pathId && r.date) pathUsageRecords.push({ date: r.date, pathId: r.pathId, model: r.model, cost: (r.cost || 0) || 0 });
+      // Date-range comparisons use the recorded cost, not today's prices.
+      if (r.pathId && r.date) pathUsageRecords.push({ date: r.date, pathId: r.pathId, model: r.model, cost: r.cost || 0 });
       // Merge provider-level records into per-model totals (authoritative in
       // non-tokscale mode). For tokscale bundles, skip the scan's own records
       // (already in usageByModel); legacy Cursor duplicates were filtered above.
       const tsOwnRecord = isTokscale && r.origin === 'tokscale';
       const providerIsSuperseded = !isTokscale && usageAuthorityKeys.has(modelKey(r.model));
       if (!tsOwnRecord && !providerIsSuperseded) {
-        mergeUsageModel(usageByModel, r.model, {
-          model: r.model,
-          cost: (r.cost || 0) || recomputeCost(r.model, r.inputTokens, r.outputTokens, r.cacheReadTokens, r.cacheWriteTokens),
-          tokens: r.tokens || 0,
-          inputTokens: r.inputTokens || 0,
-          outputTokens: r.outputTokens || 0,
-          cacheReadTokens: r.cacheReadTokens || 0,
-          cacheWriteTokens: r.cacheWriteTokens || 0,
-        });
+        mergeUsageModel(usageByModel, r.model, { ...r, cost });
       }
-    }
-    // Aggregate per-path model usage from pi session provider breakdown.
-    // Stale machine imports may have zero-cost records (generated before the pi
-    // scanner could price providers like Helmcode/nan). Recompute from tokens.
-    for (const r of providerRecords) {
+      // Path totals include records superseded in the model totals above.
       const key = r.pathId + '||' + r.model;
       const e = (pathModelUsage[key] ??= { pathId: r.pathId, model: r.model, cost: 0, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, tokscale: false });
-      const cost = (r.cost || 0) || recomputeCost(r.model, r.inputTokens, r.outputTokens, r.cacheReadTokens, r.cacheWriteTokens);
-      e.cost += cost;
-      e.tokens += r.tokens || 0;
-      e.inputTokens += r.inputTokens || 0;
-      e.outputTokens += r.outputTokens || 0;
-      e.cacheReadTokens += r.cacheReadTokens || 0;
-      e.cacheWriteTokens += r.cacheWriteTokens || 0;
+      addUsageTotals(e, r, cost);
       if (r.origin === 'tokscale') e.tokscale = true;
     }
   }
@@ -325,15 +237,15 @@ function readMachineData(dir) {
   // unreasonably low (arbitrary threshold: < $0.10/Mtok for a model that
   // should cost >= $0.50/Mtok).
   const MIN_PLAUSIBLE_BLEND = 0.10;
-  for (const [k, u] of Object.entries(usageByModel)) {
+  for (const u of Object.values(usageByModel)) {
     if (!u || !u.tokens || u.tokens < 10000) continue;
     const currentBlend = (u.cost || 0) / (u.tokens / 1_000_000);
     if (currentBlend >= MIN_PLAUSIBLE_BLEND) continue;
     // Recompute from the RAW model name (u.model, e.g. the slashed Fireworks
     // router path "accounts/fireworks/routers/kimi-k2p6-turbo"), not the
-    // modelKey-normalized key k — recomputeCost's priceOverride table is keyed
+    // modelKey-normalized key — recomputeCost's priceOverride table is keyed
     // by the raw path, which modelKey() mangles into something that misses.
-    const priced = recomputeCost(u.model, u.inputTokens, u.outputTokens, u.cacheReadTokens, u.cacheWriteTokens);
+    const priced = recomputeCost(u);
     if (priced > u.cost) u.cost = Math.round(priced * 100) / 100;
   }
   // Supplement with fresh value-run.json for any paths the stale machine
@@ -480,6 +392,7 @@ function dateFilteredValueRun(usageRecords, pathUsageRecords, usageByModel, path
 module.exports = {
   isLegacyCursorAggregate,
   mergeUsageModel,
+  addUsageTotals,
   normalizeUsageByModel,
   readMachineData,
   dateFilteredValueRun,

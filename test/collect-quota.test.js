@@ -8,22 +8,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { resolveQuotaWrite, mergeQuotaPaths, queriesCodexbar } = require('../src/roi-tracker/collect/quota.js');
-
-test('resolveQuotaWrite writes when the scan returned paths', () => {
-  assert.equal(resolveQuotaWrite({ go: {} }, { go: {}, codex: {} }), 'write');
-  assert.equal(resolveQuotaWrite(null, { go: {} }), 'write');
-});
-
-test('resolveQuotaWrite keeps last good data on an empty result', () => {
-  assert.equal(resolveQuotaWrite({ go: {} }, {}), 'keep');
-  assert.equal(resolveQuotaWrite({ go: {} }, null), 'keep');
-});
-
-test('resolveQuotaWrite flags first-run emptiness instead of silently stubbing', () => {
-  assert.equal(resolveQuotaWrite(null, {}), 'empty');
-  assert.equal(resolveQuotaWrite(null, null), 'empty');
-});
+const { mergeQuotaPaths, queriesCodexbar } = require('../src/roi-tracker/collect/quota.js');
 
 test('mergeQuotaPaths preserves failed providers with original timestamps', () => {
   // A partial run (codex fresh, go failed) must keep go's last windows:

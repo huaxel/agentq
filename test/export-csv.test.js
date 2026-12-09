@@ -127,6 +127,16 @@ test('csvLine still quotes fields containing commas/quotes/newlines', () => {
   assert.equal(csvLine([null]), '');
 });
 
+test('readDailySources rejects invalid bundle numbers before exporting', (t) => {
+  const { join } = require('node:path');
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'csv-invalid-bundle-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(join(dir, 'bad-host.json'), JSON.stringify({
+    usageRecords: [{ date: '2026-06-28', model: 'test-model', cost: 'not-a-number' }],
+  }));
+  assert.throws(() => readDailySources([], {}, dir), /bad-host\.json: usageRecords contains a non-finite numeric field/);
+});
+
 test('readDailySources does not duplicate covered Claude provider rows in pathRows', () => {
   const dir = fs.mkdtempSync(require('node:path').join(os.tmpdir(), 'csv-imports-'));
   try {
@@ -145,7 +155,7 @@ test('readDailySources does not duplicate covered Claude provider rows in pathRo
         // Aggregate-only row is suppressed because this model has dated data.
         { date: null, model: 'claude-opus-5', provider: 'claude', pathId: 'claudemax', cost: 8, inputTokens: 10 },
         // Aggregate-only model remains available as a fallback path row.
-        { date: null, model: 'claude-opus-4-8', provider: 'claude', pathId: 'claudemax', cost: 7, inputTokens: 20 },
+        { date: null, model: 'claude-opus-4-8', provider: 'claude', pathId: 'claudemax', cost: 7, tokens: 25, inputTokens: 20 },
       ],
     }));
     const config = {
@@ -165,6 +175,11 @@ test('readDailySources does not duplicate covered Claude provider rows in pathRo
       ['claude-sonnet-5', 4, 'claude'],
       ['gpt-5.5', 10, ''],
     ]);
+    const aggregate = out.pathRows.find(r => r.model === 'claude-opus-4-8');
+    assert.equal(aggregate.host, 'host.json');
+    assert.equal(aggregate.tokens, 25);
+    assert.equal(aggregate.pathSource, 'provider:claude');
+    assert.ok(out.records.some(r => r.model === 'claude-opus-4-8'));
     assert.deepEqual(out.rows.map(r => [r.model, r.cost]).sort(), [
       ['claude-opus-5', 8],
       ['claude-sonnet-5', 4],

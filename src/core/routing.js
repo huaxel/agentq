@@ -4,21 +4,27 @@
  * Routing: rank runnable choices for a task's intelligence floor and the
  * current capacity state. Pure — no fs, no clock reads.
  *
- * Order is cheapest-first, then use-it-before-it-resets, then most intelligent,
- * then id. Cost leads because a saturated path costs nothing to skip while an
- * unused window is wasted capacity. "Cheapest" means pace-adjusted cost
- * (`effectiveCostPerMTok`): quota behind pace is cheap because it would reset
- * unused, quota ahead of pace is dear because spending it displaces later work.
+ * Order is cheapest-first, then use-it-before-it-resets, then the outcome
+ * record, then most intelligent, then id. Cost leads because a saturated path
+ * costs nothing to skip while an unused window is wasted capacity. "Cheapest"
+ * means pace-adjusted cost (`effectiveCostPerMTok`): quota behind pace is cheap
+ * because it would reset unused, quota ahead of pace is dear because spending
+ * it displaces later work.
  *
  * An intelligence ESTIMATE (src/core/aa-estimate.js) is eligible exactly like a
  * real score — the tier floor applies to the estimated value — but every reason
  * it produces says so, so a caller can never mistake it for a measured score.
  * `allowUnscored` still means "no intelligence at all", not "estimated".
  *
- * A track record (src/core/track-record.js) is the one thing that can make an
+ * A track record (src/core/track-record.js) does two things. It can make an
  * entry with NO intelligence eligible: a model this user's work has repeatedly
- * accepted is a real choice even without a score. It never changes the order of
- * scored choices, and it is shown on every choice and option.
+ * accepted is a real choice even without a score. And, among choices that
+ * already cost the same and reset at the same time, it orders them by what this
+ * user's own reviews say — the record is evidence about THIS work, the
+ * intelligence score is a claim about models in general. The evidence is a
+ * coarse -1/0/1 (`evidenceRank`), applied only where everything else ties, so
+ * price and capacity still lead and an undecided record changes nothing. Every
+ * choice carries the record and the bar it was measured against.
  */
 
 const { capacityFor } = require('./capacity.js');
@@ -28,6 +34,7 @@ const {
   TRACK_RECORD_MIN_LOWER,
   TRACK_RECORD_MIN_N,
   eligibilityReason,
+  evidenceRank,
   qualifies,
   trackRecordFor,
   trackRecordReason,
@@ -40,7 +47,7 @@ const {
  */
 const TIER_FLOORS = { small: 30, medium: 38, big: 45 };
 
-const ORDER = ['effectiveCostPerMTok asc', 'resetsAt asc', 'intelligence desc', 'id asc'];
+const ORDER = ['effectiveCostPerMTok asc', 'resetsAt asc', 'trackRecord desc', 'intelligence desc', 'id asc'];
 
 /** Prefix of the routing reason a degraded (but still eligible) choice carries. */
 const DEGRADED_REASON_PREFIX = 'path degraded: ';
@@ -153,11 +160,17 @@ function healthRank(choice, health) {
 }
 
 /**
+ * The full order. Health is applied outside this comparison (a degraded path
+ * sorts after every healthy one); within one health band the terms are, in
+ * order: pace-adjusted cost, soonest reset, outcome record, intelligence, id.
+ *
  * @param {RankedChoice} a
  * @param {RankedChoice} b
+ * @param {{ minReviews?: number, minLowerBound?: number }} recordPolicy The
+ *   thresholds the evidence was judged against — the same ones eligibility uses.
  * @returns {number}
  */
-function compareChoices(a, b) {
+function compareChoices(a, b, recordPolicy) {
   const costA = a.effectiveCostPerMTok;
   const costB = b.effectiveCostPerMTok;
   if (costA !== costB) {
@@ -168,6 +181,12 @@ function compareChoices(a, b) {
   const resetA = timeKey(a.resetsAt);
   const resetB = timeKey(b.resetsAt);
   if (resetA !== resetB) return resetA - resetB;
+  // Evidence this user's own reviews carry, among choices that already tie on
+  // price and window. Coarse (-1/0/1) and neutral for anything undecided, so a
+  // record can settle a tie but can never outvote a cheaper or fresher path.
+  const evidenceA = evidenceRank(a.trackRecord, recordPolicy);
+  const evidenceB = evidenceRank(b.trackRecord, recordPolicy);
+  if (evidenceA !== evidenceB) return evidenceB - evidenceA;
   const intelA = a.intelligence;
   const intelB = b.intelligence;
   if (intelA !== intelB) {
@@ -195,8 +214,8 @@ function compareChoices(a, b) {
  *   entry says the provider may retain prompts is rejected outright.
  *   `trackRecords` is keyed by model key (resolved exactly as the catalog does),
  *   then tier; `trackRecordPolicy` holds the thresholds that unlock an
- *   unscored model.
- * @returns {{ choices: RankedChoice[], rejected: RankedChoice[], policy: { floor: number, order: string[] } }}
+ *   unscored model AND the bar an ordering record is judged against.
+ * @returns {{ choices: RankedChoice[], rejected: RankedChoice[], policy: { floor: number, order: string[], trackRecord: { minReviews: number, minLowerBound: number } } }}
  */
 function rank({
   catalog = [],
@@ -322,11 +341,13 @@ function rank({
       }
     }
 
-    // The record informs: it is shown on every surviving choice, and it never
-    // reorders anything. The eligibility sentence above already carries it for
-    // a model the record unlocked, so it is not repeated.
+    // The record is shown on every surviving choice, including the models it
+    // ordered: the sentence carries the interval and the bar, so a caller can
+    // see the evidence that decided the tie and disagree with it. The
+    // eligibility sentence already carries the record for a model it unlocked,
+    // so it is not repeated.
     if (record && record.n > 0 && !unlockedByRecord) {
-      item.reasons.push(trackRecordReason(record, tier));
+      item.reasons.push(trackRecordReason(record, tier, recordPolicy));
     }
 
     if (cap.state === 'saturated') {
@@ -366,8 +387,9 @@ function rank({
     choices.push(item);
   }
 
-  choices.sort((a, b) => (healthRank(a, pathHealth) - healthRank(b, pathHealth)) || compareChoices(a, b));
-  return { choices, rejected, policy: { floor, order: [...ORDER] } };
+  choices.sort((a, b) => (healthRank(a, pathHealth) - healthRank(b, pathHealth))
+    || compareChoices(a, b, recordPolicy));
+  return { choices, rejected, policy: { floor, order: [...ORDER], trackRecord: { ...recordPolicy } } };
 }
 
 /**
@@ -398,7 +420,7 @@ function degradedMarkers(choices = []) {
  * something to run on. `choices` and `rejected` stay for inspection.
  *
  * @param {Parameters<typeof rank>[0]} [args]
- * @returns {{ options: ReturnType<typeof shortlist>, default: RankedChoice|null, choices: RankedChoice[], rejected: RankedChoice[], policy: { floor: number, order: string[] } }}
+ * @returns {{ options: ReturnType<typeof shortlist>, default: RankedChoice|null, choices: RankedChoice[], rejected: RankedChoice[], policy: { floor: number, order: string[], trackRecord: { minReviews: number, minLowerBound: number } } }}
  */
 function recommend(args) {
   const { choices, rejected, policy } = rank(args);

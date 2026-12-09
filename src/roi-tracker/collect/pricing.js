@@ -16,7 +16,8 @@
 const https = require('https');
 const fs = require('fs');
 const { modelKey } = require('../../lib/model-key.js');
-const { homeDataPath, loadRoiConfig } = require('../../lib/home.js');
+const { homeDataPath, homeLoadOptional, loadRoiConfig } = require('../../lib/home.js');
+const { snapshotWriteDecision } = require('./snapshot-write.js');
 
 
 function getJson(url, extraOpts = {}) {
@@ -131,7 +132,7 @@ async function main() {
   console.error('pricing sources:', result.sources);
   console.error(`merged ${Object.keys(result.models).length} model keys`);
   if (process.argv.includes('--dry-run')) return;
-  const decision = resolvePricingWrite(readPreviousModels(), result.models);
+  const decision = snapshotWriteDecision(homeLoadOptional('data/pricing.json')?.models, result.models);
   if (decision === 'keep') {
     console.error('refusing to overwrite data/pricing.json with an empty result — keeping last good data');
     process.exitCode = 1;
@@ -142,24 +143,5 @@ async function main() {
   if (decision === 'empty') process.exitCode = 1;
 }
 
-function readPreviousModels() {
-  try {
-    const prev = JSON.parse(fs.readFileSync(homeDataPath('pricing.json'), 'utf8'));
-    return prev && prev.models ? prev.models : null;
-  } catch { return null; }
-}
-
-// Decide what a collection result may do to data/pricing.json.
-// A transient outage (DNS, down API) must never wipe the last known prices:
-// an empty result keeps the previous file and fails loud. Returns 'write'
-// (new data), 'keep' (empty result, previous exists), or 'empty' (empty
-// result, nothing previous — stub is written so shape stays stable, flagged).
-function resolvePricingWrite(prevModels, nextModels) {
-  const nextKeys = nextModels ? Object.keys(nextModels).length : 0;
-  if (nextKeys > 0) return 'write';
-  const prevKeys = prevModels ? Object.keys(prevModels).length : 0;
-  return prevKeys > 0 ? 'keep' : 'empty';
-}
-
 if (require.main === module) main().catch(e => { console.error(e.message); process.exit(1); });
-module.exports = { run, resolvePricingWrite };
+module.exports = { run };

@@ -31,10 +31,13 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const crypto = require('crypto');
-const { collectAsync } = require('./value-run.js');
+const { collectAsync, valueRunSource } = require('./value-run.js');
 const { fetchAndAggregateAsync } = require('./usage.js');
-const { agentqHome, homeDataPath, loadRoiConfig } = require('../../lib/home.js');
+const { agentqHome, homeDataPath, homeLoadOptional, loadRoiConfig } = require('../../lib/home.js');
 const { parseSinceArg: parseSince } = require('../../lib/since.js');
+const { round2 } = require('../pipeline-util.js');
+const { readUsageBundle, hasBundleUsage } = require('../usage-bundle.js');
+const { tokensOf } = require('../usage-tokens.js');
 
 
 const HELP = `Usage: npm run collect -- [options]
@@ -137,18 +140,9 @@ function assignRecordIds(hostname, records, sourceFor) {
   });
 }
 
-function collectionMode(argv, env = process.env) {
-  const source = env.VALUE_RUN_SOURCE;
-  const tokscale = argv.includes('--tokscale') || source === 'tokscale' || source === 'tokscale-graph';
-  const graph = tokscale && (argv.includes('--daily') || source === 'tokscale-graph');
-  return { tokscale, graph };
-}
-
-function hasUsableGraphResult(result) {
-  return Boolean(
-    result?.models && Object.keys(result.models).length > 0 &&
-    result?.records?.some(record => record.date),
-  );
+function hasUsableTokscaleResult(result, source) {
+  return Boolean(result?.models && Object.keys(result.models).length &&
+    (source !== 'tokscale-graph' || result.records?.some(record => record.date)));
 }
 
 function maxAgeMinutes(argv) {
@@ -158,24 +152,116 @@ function maxAgeMinutes(argv) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function freshEnough(bundlePath, maxAgeMin, since) {
-  if (!maxAgeMin) return false;
+function freshEnough(bundlePath, maxAgeMin, since, source) {
+  if (!maxAgeMin || !source) return false;
   let d;
-  try { d = JSON.parse(fs.readFileSync(bundlePath, 'utf8')); }
+  try { d = readUsageBundle(bundlePath); }
   catch { return false; }
-  // A bundle collected for a different --since window isn't "fresh" for this
-  // run even if it was just written — its totals cover the wrong date range.
-  if (d.since !== since) return false;
+  // A recent bundle still needs the requested date range and collection mode.
+  if (d.since !== since || d.valueRunSource !== source || !hasBundleUsage(d)) return false;
   const t = Date.parse(d.generatedAt || '');
   if (!Number.isFinite(t)) return false;
   return Date.now() - t <= maxAgeMin * 60_000;
 }
 
-function reuseFreshBundle(argv, { bundlePath, maxAgeMin, since, rel, sync = syncToGit }) {
-  if (!freshEnough(bundlePath, maxAgeMin, since)) return false;
+function reuseFreshBundle(argv, { bundlePath, maxAgeMin, since, source, rel, sync = syncToGit }) {
+  if (!freshEnough(bundlePath, maxAgeMin, since, source)) return false;
   console.error(`reusing fresh ${rel} (<= ${maxAgeMin} min old) — skipping collection`);
   if (shouldSyncGit(argv)) sync(rel);
   return true;
+}
+
+// Only ccusage needs these scans; a full Tokscale scan already covers them.
+async function appendSupplementalUsage(providerUsageRecords, since, config, pricingModels) {
+  const pricing = {
+    modelPriceAliases: config.modelPriceAliases || {},
+    pricingModels,
+  };
+
+  try {
+    const { scanAntigravitySessions } = require('../../lib/antigravity-scanner.js');
+    const agResult = scanAntigravitySessions(since, pricing);
+    if (agResult.providerRecords.length) {
+      providerUsageRecords.push(...agResult.providerRecords);
+      const logInfo = agResult.usageLogEntries ? `, ${agResult.usageLogEntries} proxy-captured calls` : '';
+      console.error(`  ✓ antigravity brain scan: ${agResult.totalSessions} sessions across ${agResult.providerRecords.length} days (model: ${agResult.model}${logInfo})`);
+    } else {
+      const logInfo = agResult.usageLogEntries ? ` (${agResult.usageLogEntries} proxy-captured calls)` : '';
+      console.error(`  ✓ antigravity brain scan: no sessions found since ${since}${logInfo}`);
+    }
+  } catch (e) {
+    console.error(`  ⚠ antigravity brain scan: ${e.message}`);
+  }
+
+  // Claude Code CLI transcripts (~/.claude/projects): standalone Claude Code
+  // usage the pi session scanner can't see (its logs live in ~/.claude, not the
+  // pi session store).
+  try {
+    const { scanClaudeSessions } = require('../../lib/claude-scanner.js');
+    const cc = scanClaudeSessions(since, config.providerPathMap || {}, pricing);
+    if (cc.providerRecords.length) {
+      providerUsageRecords.push(...cc.providerRecords);
+      console.error(`  ✓ claude code scan: ${cc.totalEntries} turns $${cc.totalCost.toFixed(2)} across ${cc.providerRecords.length} model rows (path: ${Object.keys(cc.perPath).join(',')})`);
+    } else {
+      console.error('  ✓ claude code scan: no sessions found since ' + since);
+    }
+  } catch (e) {
+    console.error(`  ⚠ claude code scan: ${e.message}`);
+  }
+
+  // Cursor: in ccusage/pi mode, prefer tokscale's Cursor API usage (REAL
+  // token/cost billing data from cursor.com's export-usage-events CSV, synced
+  // via `bunx tokscale cursor login` + `cursor sync`) over the edit-count
+  // ai-code-tracking.db estimate.
+  let cursorRecords = [];
+  try {
+    const { getTokscaleRecords } = require('../tokscale-adapter.js');
+    const ts = await getTokscaleRecords(since, { clients: ['cursor'] });
+    if (ts.available && ts.records.length) {
+      cursorRecords = ts.records.map(r => ({
+        date: null, // tokscale JSON has no per-day dates (cursor path has no startDate, so no Strategy A impact)
+        pathId: 'cursor',
+        origin: 'cursor',
+        provider: r.provider || 'cursor',
+        model: r.model,
+        cost: r.cost || 0,
+        tokens: tokensOf(r),
+        inputTokens: r.inputTokens || 0,
+        outputTokens: r.outputTokens || 0,
+        cacheReadTokens: r.cacheReadTokens || 0,
+        cacheWriteTokens: r.cacheWriteTokens || 0,
+      }));
+      const est = cursorRecords.reduce((s, r) => s + r.cost, 0);
+      console.error(`  ✓ cursor usage (tokscale API, real billing): ${ts.records.length} model rows, $${est.toFixed(2)}`);
+    }
+  } catch (e) {
+    console.error(`  ⚠ tokscale cursor unavailable (${e.message}); falling back to edit-count scanner`);
+  }
+
+  if (!cursorRecords.length) {
+    try {
+      const { scanCursorUsage } = require('../../lib/cursor-scanner.js');
+      const cursorResult = scanCursorUsage(since, {
+        ...pricing,
+        providerPathMap: config.providerPathMap || {},
+      });
+      if (cursorResult.providerRecords.length) {
+        cursorRecords = cursorResult.providerRecords.map(r => ({ ...r, origin: r.origin || 'cursor' }));
+        console.error(`  ✓ cursor AI tracking scan: ${cursorResult.totalEdits} edits across ${cursorResult.providerRecords.length} days (models: ${Object.keys(cursorResult.modelSummary).join(', ')})`);
+        const estimatedCost = cursorResult.providerRecords.reduce((s, r) => s + r.cost, 0);
+        if (estimatedCost > 0) {
+          console.error(`  cursor estimated cost: $${estimatedCost.toFixed(2)} (from pricing config — not actual billing)`);
+        }
+      }
+    } catch (e) {
+      console.error(`  ⚠ cursor AI tracking scan: ${e.message}`);
+    }
+  }
+  if (cursorRecords.length) {
+    providerUsageRecords.push(...cursorRecords);
+  } else {
+    console.error('  ✓ cursor: no usage found since ' + since);
+  }
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -193,264 +279,86 @@ async function main(argv = process.argv.slice(2)) {
   const rel = path.join('data', 'usage-imports', `${hostname.replace(/[^\w.-]/g, '_')}.json`);
   const bundlePath = homeDataPath('usage-imports', `${hostname.replace(/[^\w.-]/g, '_')}.json`);
   const maxAgeMin = maxAgeMinutes(argv);
-  if (reuseFreshBundle(argv, { bundlePath, maxAgeMin, since, rel })) return;
+  const source = valueRunSource(argv);
+  if (reuseFreshBundle(argv, { bundlePath, maxAgeMin, since, source, rel })) return;
 
   const started = Date.now();
   const elapsed = () => `${((Date.now() - started) / 1000).toFixed(1)}s`;
-  const { tokscale: useTokscale, graph: useGraph } = collectionMode(argv);
+  const useGraph = source === 'tokscale-graph';
   console.error(`collect-machine: host=${hostname} since=${since}`);
   console.error(`  output: ${rel}`);
   console.error(useGraph
     ? '  starting one dated tokscale graph scan...'
     : '  starting value-run + dated ccusage scans in parallel...');
 
-  // Aggregate modes retain ccusage's dated rows for daily exports. The
-  // recommended tokscale graph mode already has dated model/provider records,
-  // so launching ccusage as well would only rescan the same local stores. Keep
-  // ccusage as a lazy fallback: if the graph scan returns nothing usable, the
-  // fallback below re-runs the FULL ccusage collection (not just daily rows)
-  // so the bundle stays coherent.
+  // Aggregate modes need ccusage's dates for CSV; graph has its own dates.
   const fetchDatedUsage = () => fetchAndAggregateAsync(since).then(r => {
     const summary = r.available ? `${Object.keys(r.models).length} models, ${r.records.length} records` : `unavailable: ${r.error}`;
     console.error(`  ✓ usage-by-model scan done in ${elapsed()} (${summary})`);
     return r;
   });
-  const usagePromise = useGraph ? null : fetchDatedUsage();
-  // tokscale mode (--tokscale or VALUE_RUN_SOURCE=tokscale): ONE Rust scan
-  // replaces the ccusage value-run dance; usageByModel also comes from that
-  // scan (below) so the pipeline never merges two scans of the same logs.
-  // Add --daily (or VALUE_RUN_SOURCE=tokscale-graph) to use the per-day
-  // `tokscale graph` reader instead of the aggregate adapter — dated records
-  // then feed Strategy A and usageRecords.
-  const valuePromise = collectAsync(since, config, { usagePromise, source: useGraph ? 'tokscale-graph' : (useTokscale ? 'tokscale' : undefined) })
-    .then(r => { console.error(`  ✓ value-run scan done in ${elapsed()} (${Object.keys(r.perPath).length} paths)`); return r; });
-  let valueResult = await valuePromise;
-  let usage = { available: false, models: {}, records: [] };
-  // A requested graph scan that returns nothing usable must not produce a
-  // half-ccusage bundle (ccusage daily rows + empty value-run + skipped
-  // supplements = silently collapsed wallets). Redo the value run in ccusage
-  // mode so perPath, pi attribution, and the supplements below stay coherent.
-  let effectiveTokscale = useTokscale;
-  if (useGraph && !hasUsableGraphResult(valueResult)) {
-    console.error('  ⚠ tokscale graph returned no dated model data; falling back to full ccusage collection');
-    effectiveTokscale = false;
-    usage = await fetchDatedUsage();
-    // Pin the source: without this, VALUE_RUN_SOURCE=tokscale-graph would
-    // reselect the failed graph collector instead of the ccusage fallback.
-    valueResult = await collectAsync(since, config, { usagePromise: Promise.resolve(usage), source: 'ccusage' })
-      .then(r => { console.error(`  ✓ ccusage fallback value-run done in ${elapsed()} (${Object.keys(r.perPath).length} paths)`); return r; });
-  } else if (!useGraph) {
-    usage = await usagePromise;
-  }
-  let {
-    perPath,
-    piResult,
-    providerRecords: tsProviderRecords,
-    records: tsRecords,
-    models: tsModels,
-    source: valueSource,
-  } = valueResult;
-  let usageByModel = usage.available ? usage.models : {};
+  let pricingModels;
+  const collectValue = async (mode, usagePromise) => {
+    if (mode === 'ccusage') pricingModels ??= homeLoadOptional('data/pricing.json')?.models || {};
+    const result = await collectAsync(since, config, { usagePromise, source: mode, pricingModels });
+    console.error(`  ✓ ${mode} value-run scan done in ${elapsed()} (${Object.keys(result.perPath).length} paths)`);
+    return result;
+  };
 
-  // Reuse pi provider records from the value-run scan — avoids a second
-  // expensive walk of ~/.pi/agent/sessions/. In tokscale mode there is no
-  // piResult: the single tokscale scan's own provider records carry the
-  // attribution (provider + client per record) and its per-model aggregate
-  // becomes usageByModel (see below).
-  let providerUsageRecords = [];
-  let bundleProviderSource = null;
-  if (piResult?.providerRecords?.length) {
-    providerUsageRecords = piResult.providerRecords;
-    console.error(`  ✓ pi provider attribution (from value-run): ${providerUsageRecords.length} provider/model/day rows`);
-  } else if (valueSource === 'tokscale' || valueSource === 'tokscale-graph') {
-    // tokscale mode has no piResult: provider attribution comes from the SAME
-    // tokscale scan (data/tokscale-by-provider.json is the standalone A/B
-    // artifact; the bundle carries the routed records directly). Aggregate
-    // ('tokscale') records are date-less; per-day ('tokscale-graph') records
-    // carry dates, so pipeline Strategy A date-filtering and usageRecords
-    // work only in --daily mode. Both feed pathModelUsage + usageByModel.
-    if (tsProviderRecords?.length) {
-      providerUsageRecords = tsProviderRecords;
-      console.error(`  ✓ tokscale provider attribution (from value-run): ${tsProviderRecords.length} provider/model rows (${valueSource === 'tokscale-graph' ? 'dated' : 'date-less'})`);
-      bundleProviderSource = 'tokscale';
-    } else {
-      console.error('  ⚠ tokscale value-run mode: no provider records from scan');
-    }
-    // tokscale and ccusage daily price the SAME local logs (claude-opus-4-8 is
-    // ~$615 in both), so folding both into one usageByModel would double count
-    // every overlapping model. In tokscale mode the tokscale aggregate is the
-    // single source; ccusage daily still feeds dated usageRecords below.
-    if (tsModels && Object.keys(tsModels).length) {
-      usageByModel = tsModels;
-      console.error(`  ✓ usage-by-model from tokscale scan: ${Object.keys(tsModels).length} models (replaces ccusage daily — no double count)`);
-    }
+  let usagePromise = useGraph ? null : fetchDatedUsage();
+  let valueResult = await collectValue(source, usagePromise);
+  if (source !== 'ccusage' && !hasUsableTokscaleResult(valueResult, source)) {
+    // Don't mix ccusage's daily rows with empty Tokscale path attribution.
+    console.error(`  ⚠ ${source} returned no usable model data; falling back to full ccusage collection`);
+    usagePromise ??= fetchDatedUsage();
+    valueResult = await collectValue('ccusage', usagePromise);
+  }
+  const usage = usagePromise ? await usagePromise : { available: false };
+  const { perPath, source: valueSource } = valueResult;
+  const usedTokscale = valueSource !== 'ccusage';
+  // Tokscale model totals and provider rows come from the same scan. Don't
+  // merge in ccusage model totals: that would count overlapping sessions twice.
+  const usageByModel = usedTokscale ? valueResult.models : (usage.available ? usage.models : {});
+  const providerUsageRecords = usedTokscale ? valueResult.providerRecords : [...(valueResult.piResult?.providerRecords || [])];
+  if (usedTokscale) {
+    console.error(`  ✓ ${valueSource}: ${Object.keys(usageByModel).length} models, ${providerUsageRecords.length} provider rows (from the same scan)`);
   } else {
-    console.error(`  ⚠ pi provider attribution: no records from value-run scan`);
+    console.error(`  pi provider attribution (from value-run): ${providerUsageRecords.length} rows`);
+    await appendSupplementalUsage(providerUsageRecords, since, config, pricingModels);
   }
 
-  // Antigravity brain session scan: parses agy CLI / IDE / Core brain
-  // transcripts for session-level usage data separate from pi session files.
-  // SKIPPED in tokscale modes: tokscale's local scan already covers the
-  // antigravity-cli client (~$170 here, provider-attributed), so running the
-  // brain scan on top would double count antigravity spend. ccusage mode needs
-  // it (ccusage's per-agent path excludes antigravity).
-  if (!effectiveTokscale) {
-  try {
-    const { scanAntigravitySessions } = require('../../lib/antigravity-scanner.js');
-    let pricingData;
-    try {
-      pricingData = JSON.parse(fs.readFileSync(homeDataPath('pricing.json'), 'utf8'));
-    } catch { pricingData = { models: {} }; }
-    const agResult = scanAntigravitySessions(since, {
-      modelPriceAliases: config.modelPriceAliases || {},
-      pricingModels: pricingData.models || {},
-    });
-    if (agResult.providerRecords.length) {
-      providerUsageRecords.push(...agResult.providerRecords);
-      const logInfo = agResult.usageLogEntries ? `, ${agResult.usageLogEntries} proxy-captured calls` : '';
-      console.error(`  ✓ antigravity brain scan: ${agResult.totalSessions} sessions across ${agResult.providerRecords.length} days (model: ${agResult.model}${logInfo})`);
-    } else {
-      const logInfo = agResult.usageLogEntries ? ` (${agResult.usageLogEntries} proxy-captured calls)` : '';
-      console.error(`  ✓ antigravity brain scan: no sessions found since ${since}${logInfo}`);
-    }
-  } catch (e) {
-    console.error(`  ⚠ antigravity brain scan: ${e.message}`);
-  }
-
-  // Claude Code CLI transcripts (~/.claude/projects): standalone Claude Code
-  // usage the pi session scanner can't see (its logs live in ~/.claude, not the
-  // pi session store). tokscale reads them; this makes the DEFAULT pipeline
-  // capture them too. Skipped in tokscale modes (tokscale already scans ~/.claude).
-  try {
-    const { scanClaudeSessions } = require('../../lib/claude-scanner.js');
-    let pricingData;
-    try {
-      pricingData = JSON.parse(fs.readFileSync(homeDataPath('pricing.json'), 'utf8'));
-    } catch { pricingData = { models: {} }; }
-    const cc = scanClaudeSessions(since, config.providerPathMap || {}, {
-      modelPriceAliases: config.modelPriceAliases || {},
-      pricingModels: pricingData.models || {},
-    });
-    if (cc.providerRecords.length) {
-      providerUsageRecords.push(...cc.providerRecords);
-      console.error(`  ✓ claude code scan: ${cc.totalEntries} turns $${cc.totalCost.toFixed(2)} across ${cc.providerRecords.length} model rows (path: ${Object.keys(cc.perPath).join(',')})`);
-    } else {
-      console.error('  ✓ claude code scan: no sessions found since ' + since);
-    }
-  } catch (e) {
-    console.error(`  ⚠ claude code scan: ${e.message}`);
-  }
-  } // end if (!effectiveTokscale) — supplements run in ccusage mode (incl. graph fallback)
-
-  // Cursor: in ccusage/pi mode, prefer tokscale's Cursor API usage (REAL
-  // token/cost billing data from cursor.com's export-usage-events CSV, synced
-  // via `bunx tokscale cursor login` + `cursor sync`) over the edit-count
-  // ai-code-tracking.db estimate. In tok-scale mode the main all-client scan
-  // already includes Cursor, so a second Cursor scan would duplicate it.
-  let cursorRecords = [];
-  let cursorSource = 'none';
-  if (!effectiveTokscale) {
-  try {
-    const { getTokscaleUsageAsync } = require('../tokscale-adapter.js');
-    const ts = await getTokscaleUsageAsync(since, { clients: ['cursor'] });
-    if (ts.available && ts.records.length) {
-      cursorRecords = ts.records.map(r => ({
-        date: null, // tokscale JSON has no per-day dates (cursor path has no startDate, so no Strategy A impact)
-        pathId: 'cursor',
-        origin: 'cursor',
-        provider: r.provider || 'cursor',
-        model: r.model,
-        cost: r.cost || 0,
-        tokens: (r.inputTokens || 0) + (r.outputTokens || 0) + (r.cacheReadTokens || 0) + (r.cacheWriteTokens || 0),
-        inputTokens: r.inputTokens || 0,
-        outputTokens: r.outputTokens || 0,
-        cacheReadTokens: r.cacheReadTokens || 0,
-        cacheWriteTokens: r.cacheWriteTokens || 0,
-      }));
-      cursorSource = 'tokscale';
-      const est = cursorRecords.reduce((s, r) => s + r.cost, 0);
-      console.error(`  ✓ cursor usage (tokscale API, real billing): ${ts.records.length} model rows, $${est.toFixed(2)}`);
-    }
-  } catch (e) {
-    console.error(`  ⚠ tokscale cursor unavailable (${e.message}); falling back to edit-count scanner`);
-  }
-
-  if (!cursorRecords.length) {
-    try {
-      const { scanCursorUsage } = require('../../lib/cursor-scanner.js');
-      let pricingData;
-      try {
-        pricingData = JSON.parse(fs.readFileSync(homeDataPath('pricing.json'), 'utf8'));
-      } catch { pricingData = { models: {} }; }
-      const cursorResult = scanCursorUsage(since, {
-        modelPriceAliases: config.modelPriceAliases || {},
-        pricingModels: pricingData.models || {},
-        providerPathMap: config.providerPathMap || {},
-      });
-      if (cursorResult.providerRecords.length) {
-        cursorRecords = cursorResult.providerRecords.map(r => ({ ...r, origin: r.origin || 'cursor' }));
-        cursorSource = 'edit-count';
-        console.error(`  ✓ cursor AI tracking scan: ${cursorResult.totalEdits} edits across ${cursorResult.providerRecords.length} days (models: ${Object.keys(cursorResult.modelSummary).join(', ')})`);
-        const estimatedCost = cursorResult.providerRecords.reduce((s, r) => s + r.cost, 0);
-        if (estimatedCost > 0) {
-          console.error(`  cursor estimated cost: $${estimatedCost.toFixed(2)} (from pricing config — not actual billing)`);
-        }
-      }
-    } catch (e) {
-      console.error(`  ⚠ cursor AI tracking scan: ${e.message}`);
-    }
-  }
-  }
-  if (cursorRecords.length) {
-    providerUsageRecords.push(...cursorRecords);
-  } else {
-    console.error('  ✓ cursor: no usage found since ' + since);
-  }
-
-  // Preserve raw daily rows for downstream CSV exports. Keeps each host's
-  // local view so multi-machine merges don't double-count. In per-day
-  // tokscale-graph mode the dated graph records ARE the daily rows (toksScale
-  // sees sessions ccusage's daily misses), so use them; otherwise ccusage daily.
-  const useGraphUsageRecords = valueSource === 'tokscale-graph' && Array.isArray(tsRecords) && tsRecords.length && tsRecords.some(r => r.date);
-  const usageRecords = useGraphUsageRecords ? tsRecords.map(r => ({
+  // Only the graph scan can supply both provider attribution and daily rows.
+  const graphRows = valueSource === 'tokscale-graph';
+  const dailyRows = graphRows ? valueResult.records : (usage.available ? usage.records : []);
+  const usageRecords = dailyRows.map(r => ({
     date: r.date,
     model: r.model,
-    agent: r.client || r.agent || '',
+    agent: graphRows ? r.client || r.agent || '' : r.agent,
     inputTokens: r.inputTokens || 0,
     outputTokens: r.outputTokens || 0,
     cacheReadTokens: r.cacheReadTokens || 0,
     cacheWriteTokens: r.cacheWriteTokens || 0,
     cost: r.cost || 0,
-  })) : (usage.available ? usage.records.map(r => ({
-    date: r.date,
-    model: r.model,
-    agent: r.agent,
-    inputTokens: r.inputTokens || 0,
-    outputTokens: r.outputTokens || 0,
-    cacheReadTokens: r.cacheReadTokens || 0,
-    cacheWriteTokens: r.cacheWriteTokens || 0,
-    cost: r.cost || 0,
-  })) : []);
+  }));
 
-  const round2 = n => Math.round(n * 100) / 100;
-  const canonicalUsageRecords = assignRecordIds(
-    hostname,
-    usageRecords,
-    () => valueSource || 'usage',
-  );
+  const valueRun = {};
+  for (const [k, v] of Object.entries(perPath)) valueRun[k] = round2(v);
+  if (!hasBundleUsage({ valueRun, usageByModel, usageRecords, providerUsageRecords })) {
+    throw new Error(`no usage collected; leaving ${rel} untouched`);
+  }
+
+  const canonicalUsageRecords = assignRecordIds(hostname, usageRecords, () => valueSource);
   const canonicalProviderRecords = assignRecordIds(
     hostname,
     providerUsageRecords,
-    record => record.origin || bundleProviderSource || 'provider',
+    record => record.origin || (usedTokscale ? 'tokscale' : 'provider'),
   );
-  const valueRun = {};
-  for (const [k, v] of Object.entries(perPath)) valueRun[k] = round2(v);
-
   const bundle = {
     usageSchemaVersion: 1,
     hostname,
     generatedAt: new Date().toISOString(),
     since,
+    valueRunSource: valueSource,
     valueRun,
     usageByModel,
     usageRecords: canonicalUsageRecords,
@@ -458,7 +366,7 @@ async function main(argv = process.argv.slice(2)) {
   };
   // Mark tokscale-mode bundles so the pipeline knows providerUsageRecords are
   // the same scan as usageByModel (skip the additive merge — no double count).
-  if (bundleProviderSource) bundle.providerUsageSource = bundleProviderSource;
+  if (usedTokscale) bundle.providerUsageSource = 'tokscale';
 
   fs.writeFileSync(bundlePath, JSON.stringify(bundle, null, 2) + '\n');
   console.error(`wrote ${rel} — host ${hostname}, ` +
@@ -477,7 +385,6 @@ module.exports = {
   freshEnough,
   reuseFreshBundle,
   shouldSyncGit,
-  collectionMode,
-  hasUsableGraphResult,
+  hasUsableTokscaleResult,
   assignRecordIds,
 };

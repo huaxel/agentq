@@ -82,16 +82,12 @@ function positiveMinutes(raw, flag) {
 
 function collectMachineArgs(argv, env = process.env) {
   const args = [];
-  const sinceIdx = argv.indexOf('--since');
-  if (sinceIdx !== -1 && argv[sinceIdx + 1]) {
-    const cleaned = parseSinceArg(argv);
-    const y = cleaned.slice(0, 4);
-    const m = cleaned.slice(4, 6);
-    const d = cleaned.slice(6, 8);
-    args.push('--since', `${y}-${m}-${d}`);
-  }
+  if (argv.includes('--since')) args.push('--since', parseSinceArg(argv));
 
-  if (!argv.includes('--fresh')) {
+  if (argv.includes('--fresh')) {
+    // Omission would let collect-machine fall back to its environment default.
+    args.push('--max-age-min', '0');
+  } else {
     const maxAgeIdx = argv.indexOf('--max-age-min');
     if (maxAgeIdx !== -1) {
       args.push('--max-age-min', positiveMinutes(argv[maxAgeIdx + 1], '--max-age-min'));

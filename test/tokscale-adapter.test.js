@@ -15,7 +15,7 @@ const fixture = {
   entries: [
     {
       client: 'pi', mergedClients: null, model: 'gpt-5.5', provider: 'openai-codex',
-      input: 1000, output: 500, cacheRead: 200, cacheWrite: 0, reasoning: 0,
+      input: 1000, output: 500, cacheRead: 200, cacheWrite: 40, reasoning: 20,
       messageCount: 3, cost: 1.25,
     },
     {
@@ -50,16 +50,27 @@ test('parseTokscaleJson tolerates malformed/empty entries', () => {
 });
 
 test('aggregateRecords merges providers per model and sums tokens/cost', () => {
-  const { models, totalCost, totalTokens, totalMessages } = aggregateRecords(parseTokscaleJson(fixture));
+  const { models, totals } = aggregateRecords(parseTokscaleJson(fixture));
   const gpt = models['gpt-5-5'];
   assert.deepEqual(gpt.providers, ['nan', 'openai-codex']);
   assert.equal(gpt.cost, 2.0); // 1.25 + 0.75
-  assert.equal(gpt.tokens, 3800); // 1000+500+200 + 2000+100
+  assert.equal(gpt.cacheWriteTokens, 40);
+  assert.equal(gpt.tokens, 3840); // Includes cache writes, excludes separately reported reasoning.
   assert.equal(gpt.messageCount, 4);
   assert.equal(models['claude-opus-4-8'].providers[0], 'anthropic');
-  assert.equal(totalCost, 4.0);
-  assert.equal(totalTokens, 4550);
-  assert.equal(totalMessages, 6);
+  assert.deepEqual(totals, {
+    cost: 4, tokens: 4590, messages: 6,
+    inputTokens: 3500, outputTokens: 850, cacheReadTokens: 200, cacheWriteTokens: 40, reasoningTokens: 20,
+  });
+});
+
+test('aggregateRecords rounds report cost after summing unrounded rows', () => {
+  const { models, totals } = aggregateRecords([
+    { model: 'alpha', cost: 0.004 },
+    { model: 'beta', cost: 0.004 },
+  ]);
+  assert.equal(models.alpha.cost + models.beta.cost, 0);
+  assert.equal(totals.cost, 0.01);
 });
 
 test('diffUsage aligns ccusage keys through modelKey even when stored raw', () => {
@@ -102,6 +113,14 @@ test('tokscaleArgs builds ISO dates, group-by, and client filter', () => {
     '--json', '--no-spinner', '--group-by', 'client,provider,model',
     '--since', '2026-05-01', '--client', 'pi,claude',
   ]);
+});
+
+test('Tokscale and shared collector validation agree on leap days', () => {
+  const { parseSinceArg } = require('../src/lib/since.js');
+  assert.equal(parseSinceArg(['--since', '2024-02-29']), '20240229');
+  assert.equal(toTokscaleDate('20240229'), '2024-02-29');
+  assert.throws(() => parseSinceArg(['--since', '2025-02-29']), /Invalid date value/);
+  assert.throws(() => toTokscaleDate('2025-02-29'), /Invalid date for tokscale --since/);
 });
 
 test('toTokscaleDate normalizes and validates', () => {

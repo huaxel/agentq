@@ -750,7 +750,8 @@ benchmark registry, so a new subscription is one config entry and a registry row
 that still carries an old `on*` column is simply ignored.
 
 The router ranks eligible runnables cheapest-first, then by soonest reset, then
-by intelligence. `--tier small|medium|big` (default `medium`) sets the
+by this user's own outcome record (only where the first two tie), then by
+intelligence. `--tier small|medium|big` (default `medium`) sets the
 intelligence floor. Unknown or stale quota is never treated as available: a path
 without a fresh observation is ineligible, and when nothing is eligible the run
 fails with the rejection reasons instead of silently falling back to a model.
@@ -920,15 +921,15 @@ about. So a recommendation is a **shortlist** of up to four options, each
 carrying the roles that make it interesting:
 
 - `cheapest` — the lowest pace-adjusted cost per MTok. Found by price, not by
-position, so a degraded path can still be the cheapest thing on the board.
+position, so a degraded path can still be cheapest. Omitted if no price is known.
 - `smartest` — the highest intelligence. A measured score beats an AA-derived
   estimate when the two tie.
 - `expiring` — the most-behind path: among choices whose pace is `behind`, the
   lowest projection, which is the most quota projected to go unused. Ties go to
   the earlier reset. Left out when no choice is behind pace.
-- `best-value` — the most intelligence per pace-adjusted dollar among the
-  choices that have not already earned a role. A free (local) path only counts
-  when no paid choice exists.
+- `best-value` — the most intelligence per pace-adjusted dollar among scored,
+  priced choices, even if the winner already has another role. Free paths
+  compete by intelligence only if no scored paid choice exists.
 
 A choice that earns several roles is one option with several roles, the
 remaining slots are filled in rank order as `alternative`, and ties prefer a
@@ -950,16 +951,39 @@ main assistant, or a person) looks at what a model produced and records a
 verdict.
 
 ```bash
-agentq review add --model mistral/deepseek-v4-1-flash-1017 --tier medium \
-  --verdict accepted-with-fixes --task <task-id> --note "tests needed a rerun"
+agentq review add --task <task-id> --verdict accepted-with-fixes --note "tests needed a rerun"
 agentq review list --model mistral/deepseek-v4-1-flash-1017
 agentq review stats
 ```
 
+`agentq review inbox [--limit N] [--json]` lists succeeded and failed tasks in
+an existing queue without a review linked by full task ID. Oldest completions
+come first (missing finish times last); the default limit is 20, maximum 100.
+Inspect a result with `agentq show --id ID` before recording a verdict. A failed
+run is not automatically a rejected review. This is a task-level inbox, not an
+attempt history: any linked review removes the task, even after a requeue.
+Over MCP, use the read-only `review_inbox` tool and inspect a row with `get_task`.
+On the orchestrator dashboard, **Load review inbox** shows up to 20 tasks. Use
+**Inspect** for task details. Its **Last recorded completion** section shows the
+worker summary, executor exit, reported verification and (when available) the
+verification command, exit and artifact check. Branch, worktree and log paths
+are displayed as text, not opened. A missing verification flag is not a failed
+check, and a worker report is not a review verdict. Choose a verdict and optionally add a note, then select **Record verdict**. The
+form appears only for an unreviewed, finished task with attributable work.
+Submitting refreshes the inbox. `POST /api/tasks/:id/review` uses the queue’s
+existing API auth, accepts only the inspected revision, verdict and optional
+note, and refuses a stale or duplicate submission with HTTP 409. It records
+`dashboard` as the review channel, not an authenticated person's identity.
+
 `--verdict` is `accepted`, `accepted-with-fixes` or `rejected`; `--tier` is
 `small`, `medium` or `big`. `--task` is optional because the work may not have
-gone through the queue — a model run by hand is still evidence. Over MCP the
-same thing is `review_task { id, verdict, note?, tier? }`: the model is the one
+gone through the queue. For queued work, pass the full ID or a unique prefix of
+at least six characters. Unknown or ambiguous IDs are refused without adding a
+review. The stored link is always the full ID for new CLI reviews; older reviews
+are not rewritten. For linked CLI reviews, omit `--model` and `--tier` to use
+recorded attribution. An explicit model must match, even if the historical
+model is no longer in the runnable catalog. Off-queue reviews still require a
+known model and an explicit tier. Over MCP the equivalent is `review_task { id, verdict, note?, tier? }`: the model is the one
 the task actually ran on (the latest `model-chosen` event, else the task's
 stored model), and the tier is the argument, else the tier recorded at
 dispatch, else `medium`. Only a `succeeded` or `failed` task can be reviewed.
@@ -984,22 +1008,41 @@ rows carry no tier, so they count at `medium` (and, by inheritance, `small`).
 Each record reports `n`, the counts per verdict, the weighted `rate`, and the
 **Wilson score lower bound at 95%** of that rate (`z = 1.96`). The bound is what
 keeps a small sample honest: 5 of 5 accepted is only ≈0.566, while 10 of 10 is
-≈0.722.
+≈0.722. The mirrored upper bound is reported too (`upperBound`), and it is what
+lets bad evidence be honest in the other direction: only when even the
+optimistic reading misses the bar does a record argue against its model.
 
-A track record only ever *unlocks* a model, it never reorders one. An entry
-with no intelligence at all becomes eligible for a tier when its record has at
-least `minReviews` reviews and a lower bound of at least `minLowerBound`; its
-intelligence stays unknown (`—` in the table) and it sorts by cost like
-everything else. Both thresholds are overridable in `config/roi.config.json`:
+A track record does two things.
+
+First, it can **unlock** a model. An entry with no intelligence at all becomes
+eligible for a tier when its record has at least `minReviews` reviews and a
+lower bound of at least `minLowerBound`; its intelligence stays unknown (`—` in
+the table) and it sorts by cost like everything else. Both thresholds are
+overridable in `config/roi.config.json`:
 
 ```json
 "trackRecord": { "minReviews": 5, "minLowerBound": 0.7 }
 ```
 
-A scored model's order never changes; its record is shown and, when `n > 0`,
-explained in its reasons (`track record 4/5 at big`). `pick` prints the record
-as a `record` column (`5/6`, or `—`), `agentq review stats` prints the full
-table, and the `track_records` MCP tool returns the same rows as JSON.
+Second, it can **order** choices — but only where everything else already ties,
+and only coarsely. Among choices with the same pace-adjusted cost and the same
+reset time, a record that clears the bar sorts ahead of one that does not, which
+sorts ahead of an undecided interval. This is the one place where what this
+user's own reviews say outranks the benchmark score, and it applies there on
+purpose: the score is a claim about models in general, the record is evidence
+about this queue's work, and a tie is where the general claim has nothing left
+to say. Cost and window still lead, so a record never outvotes a cheaper or
+fresher path, and below `minReviews` reviews — or with an interval still
+straddling the bar — the record changes nothing at all.
+
+The order is therefore `effectiveCostPerMTok asc`, `resetsAt asc`,
+`trackRecord desc`, `intelligence desc`, `id asc`, and the thresholds used are
+the ones `rank()` returns in `policy.trackRecord`, so a caller can see exactly
+what bar the order was measured against. Every ranked choice carries its record
+and a sentence naming that bar (`track record 6/6 at big (95% interval
+0.61-1.00, undecided against the 0.70 bar)`). `pick` prints the record as a
+`record` column (`5/6`, or `—`), `agentq review stats` prints the full table,
+and the `track_records` MCP tool returns the same rows as JSON.
 
 `review stats` and `track_records` also report `needed`: how many more accepted
 reviews would clear both thresholds, counted one review at a time from the
@@ -1023,6 +1066,29 @@ task and reviewer are frozen. The amendment is stamped on the row
 (`amended_at`), and `review list` prints each review's numeric `id` so you know
 what to point `amend` at. Track records are recomputed from the current rows,
 so an amend flows straight through to `review stats` and `pick`.
+
+### Recorded cost per accepted task
+
+`agentq review costs [--json]` reads an existing queue without dispatching or
+changing routing. Within each reviewed runnable ID, exact tier and repository,
+`usdPerAccepted` is the sum of recorded USD for all included tasks (including
+rejections and accepts with fixes), divided by the number accepted without
+fixes. With no clean accepts the rate is null, not zero.
+
+`coverage` counts finished tasks and those with at least one linked review,
+separately for `succeeded` and `failed`. A task with two reviews or without a
+price counts as reviewed here even though its cost is excluded below. Compare
+the two fractions before using the cost figure: if failures rarely get reviewed,
+the reviewed sample can make the model look cheaper than it is.
+
+This describes reviewed work only, not subscription spend or comparative model
+quality. `excludedReviews` counts review rows outside the cohort by first
+applicable reason: no linked task, multiple reviews, non-single attempt or
+manual requeue, missing or multiple usage rows, or no positive finite cost.
+A stored zero cannot distinguish free usage from a missing price. Attribution
+uses the review's model label, not a reconstruction from token logs.
+
+The read-only `review_costs` MCP tool returns the same JSON report.
 
 ### Path health
 
@@ -1485,6 +1551,13 @@ on the job; the harness only supplies the default. `--workflow`, feedback jobs
 and `--cua` stay pi-only: a claude-harness model is refused for them before the
 job is claimed. A runnable whose harness agentq cannot launch is refused the
 same way rather than silently running on pi.
+
+The native Pi wrappers (`pi-task.sh` and `pi-workflow.sh`) allocate a private
+transcript per invocation under the worktree’s Git directory. Reusing the
+worktree on retry preserves files, not the previous model’s conversation or
+usage. For deliberate continuation, use the specific transcript path printed
+at launch (also recorded in the executor result); an ordinary retry is not a
+resume. Removing the linked worktree removes its transcripts.
 
 ### Executor contract
 

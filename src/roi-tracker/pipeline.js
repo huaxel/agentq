@@ -25,10 +25,10 @@ const { modelKey } = require('../lib/model-key.js');
 const { agentqHome, homeDataPath, homeLoad, homeLoadOptional, loadRequiredRoiConfig, loadRoiConfig } = require('../lib/home.js');
 const { validateConfig, configWarnings } = require('../lib/validate-config.js');
 const { underwaterAlerts, breakEven } = require('../lib/alerts.js');
-const { parseDate8, date8, round2 } = require('./pipeline-util.js');
+const { round2 } = require('./pipeline-util.js');
 const {
-  isLegacyCursorAggregate,
   mergeUsageModel,
+  addUsageTotals,
   normalizeUsageByModel,
   readMachineData,
   dateFilteredValueRun,
@@ -58,7 +58,8 @@ function run(configOverride) {
   // A `models` entry the registry does not have covers nothing, which is a
   // warning (the registry can lag a new subscription) rather than a failure.
   for (const warning of configWarnings(config, inputs)) console.error(`  ⚠ ${warning}`);
-  const machine = readMachineData();
+  const pricing = loadOptional('data/pricing.json');
+  const machine = readMachineData(undefined, { config, pricing });
 
   // Attach value run to each path, then derive economics + effMults.
   // Pass each path's own window (via startDate, falling back to the global
@@ -111,68 +112,37 @@ function run(configOverride) {
 
   // Live list pricing joined per model on the shared key; usage is the merged
   // per-machine total.
-  const pricing = loadOptional('data/pricing.json');
   const usageByModel = machine.usageByModel;
 
   // Trim to a renderer-friendly shape.
-  const seenModelKeys = new Set();
+  const seenModelKeys = new Set(scored.map(row => modelKey(row.model)));
+  const registeredKeys = new Set(seenModelKeys);
   const usageShape = u => ({ cost: round2(u.cost || 0), tokens: u.tokens, inputTokens: u.inputTokens || 0, outputTokens: u.outputTokens || 0, cacheReadTokens: u.cacheReadTokens || 0, cacheWriteTokens: u.cacheWriteTokens || 0 });
   // Resolve aliased pricing/usage keys (e.g. umans/* -> base model).
-  const __aliases = loadRoiConfig().modelPriceAliases || {};
+  const aliases = Object.entries(config.modelPriceAliases || {});
   function resolveKey(k) {
-    const alias = Object.entries(__aliases).find(([ak]) => ak.toLowerCase() === k.toLowerCase())?.[1];
+    const alias = aliases.find(([ak]) => ak.toLowerCase() === k.toLowerCase())?.[1];
     return alias || k;
+  }
+  // Direct benchmark matches own their usage. For the remaining keys, the
+  // first alias to a registered target claims the normalized usage key.
+  const usageAliasesByTarget = new Map();
+  for (const [rawKey, target] of aliases) {
+    const targetKey = target.toLowerCase();
+    const aliasKey = modelKey(rawKey);
+    if (!registeredKeys.has(targetKey) || seenModelKeys.has(aliasKey)) continue;
+    seenModelKeys.add(aliasKey);
+    const keys = usageAliasesByTarget.get(targetKey) || [];
+    keys.push(aliasKey);
+    usageAliasesByTarget.set(targetKey, keys);
   }
   const models = scored.map(r => {
     const k = modelKey(r.model);
-    seenModelKeys.add(k);
-    // Also register any alias keys that point to this model key, so the
-    // left-join below does not re-insert them as unregistered orphans.
-    // Use modelKey() to normalize the alias key — otherwise dot vs dash
-    // mismatches (qwen3.6 vs qwen3-6) cause orphans.
-    for (const [ak, av] of Object.entries(__aliases)) {
-      if (av.toLowerCase() === k.toLowerCase()) {
-        seenModelKeys.add(ak);
-        seenModelKeys.add(modelKey(ak));
-      }
-    }
-    // Resolve pricing key and also check for usage under alias keys
-    // (e.g. usage stored as 'umans-coder' but scored as 'claude-sonnet-4-6').
-    const rk = resolveKey(k);
-    const pp = pricing?.models?.[rk];
+    const pp = pricing?.models?.[resolveKey(k)];
     let u = usageByModel[k];
-    // Reverse-alias lookup: merge usage from ALL alias keys that point to this
-    // scored model. A single find() is not enough because multiple aliases may
-    // map to the same target (qwen3.6 -> qwen3-6-35b-a3b AND umans-flash ->
-    // qwen3-6-35b-a3b), and the first match may have minimal usage while another
-    // holds the bulk of the cost.
-    const aliasEntries = Object.entries(__aliases).filter(([, av]) => av.toLowerCase() === k.toLowerCase());
-    const seenAliasUsageKeys = new Set();
-    for (const [rawKey] of aliasEntries) {
-      // Identity aliases (e.g. claude-sonnet-5 -> claude-sonnet-5) point at
-      // the same normalized usage key and must not add that usage a second
-      // time. Multiple alias spellings can also normalize to one usage key.
-      const aliasUsageKey = modelKey(rawKey);
-      if (aliasUsageKey === k || seenAliasUsageKeys.has(aliasUsageKey)) continue;
-      seenAliasUsageKeys.add(aliasUsageKey);
-      // Try the raw alias key first, then the modelKey-normalized version.
-      const aliasUsage = usageByModel[rawKey] || usageByModel[aliasUsageKey];
-      if (aliasUsage) {
-        if (!u) {
-          u = aliasUsage;
-        } else {
-          // Merge alias usage into target (additive — no double-count)
-          u = {
-            ...u,
-            cost: (u.cost || 0) + (aliasUsage.cost || 0),
-            tokens: (u.tokens || 0) + (aliasUsage.tokens || 0),
-            inputTokens: (u.inputTokens || 0) + (aliasUsage.inputTokens || 0),
-            outputTokens: (u.outputTokens || 0) + (aliasUsage.outputTokens || 0),
-            cacheReadTokens: (u.cacheReadTokens || 0) + (aliasUsage.cacheReadTokens || 0),
-            cacheWriteTokens: (u.cacheWriteTokens || 0) + (aliasUsage.cacheWriteTokens || 0),
-          };
-        }
-      }
+    for (const aliasKey of usageAliasesByTarget.get(k) || []) {
+      const aliasUsage = usageByModel[aliasKey];
+      if (aliasUsage) u = u ? addUsageTotals({ ...u }, aliasUsage) : aliasUsage;
     }
     return {
       model: r.model,
@@ -202,51 +172,11 @@ function run(configOverride) {
     };
   });
 
-  // Left-join usage onto the benchmark registry: keep usage whose normalized key
-  // has no benchmark-input row so large unregistered/free/local models are visible
-  // instead of being silently dropped from exports and spend checks.
-  // Resolve aliases for pricing so umans/* models show list prices.
-  //
-  // Important: some usageByModel keys ARE alias keys (e.g. qwen3-6 -> qwen3-6-35b-a3b).
-  // seenModelKeys registers alias keys too, so the raw key gets skipped. But the
-  // target model may not exist yet if it has no benchmark entry and no direct usage.
-  // In that case we create an entry under the target model name with the alias's usage.
+  // Keep usage outside the benchmark registry visible. The keys already
+  // joined above must not generate another usage row via a pricing alias.
   for (const [k, u] of Object.entries(usageByModel)) {
-    if (seenModelKeys.has(k)) {
-      // This key was skipped because it matches an alias. Check if the resolved
-      // target is already in the output — if not, create it so the cost isn't lost.
-      const rk = resolveKey(k);
-      if (rk !== k && !seenModelKeys.has(rk)) {
-        // Target model not in output — create unregistered entry under target name
-        const pp = pricing?.models?.[rk];
-        models.push({
-          model: rk,
-          registered: false,
-          complete: false,
-          genIntel: null,
-          capTax: null,
-          capHobby: null,
-          valTax: null,
-          valHobby: null,
-          tierTax: null,
-          tierHobby: null,
-          mtok: null,
-          minCost: null,
-          bestPath: '',
-          speed: null,
-          list: {
-            xlsx: null,
-            openrouter: pp?.openrouter?.blend ?? null,
-            opencode: pp?.opencode?.blend ?? null,
-          },
-          usage: usageShape(u),
-        });
-        seenModelKeys.add(rk);
-      }
-      continue;
-    }
-    const rk = resolveKey(k);
-    const pp = pricing?.models?.[rk];
+    if (seenModelKeys.has(k)) continue;
+    const pp = pricing?.models?.[resolveKey(k)];
     models.push({
       model: u.model || k,
       registered: false,
@@ -374,10 +304,14 @@ function findFreeScoredModels(models) {
   return (models || []).filter(m => m.complete && (m.mtok == null || m.mtok === 0));
 }
 
-function main() {
+function runWithTrend() {
   const out = run();
-  const config = loadRoiConfig();
   out.trend = snapshotAndTrend(out);
+  return out;
+}
+
+function main() {
+  const out = runWithTrend();
   const outPath = homeDataPath('roi-output.json');
   fs.writeFileSync(outPath, JSON.stringify(out, null, 2));
   console.error(`wrote ${path.relative(agentqHome(), outPath)} — ${out.models.length} models, ${out.economics.length} paths`);
@@ -394,7 +328,7 @@ function main() {
   }
   const unregistered = out.models.filter(m => m.registered === false && m.usage);
   if (unregistered.length) {
-    const ignore = new Set(unscorableModels(config));
+    const ignore = new Set(out.unscorable);
     const actionable = unregistered.filter(m => !ignore.has(modelKey(m.model)));
     const covered = unregistered.length - actionable.length;
     if (actionable.length) {
@@ -419,7 +353,7 @@ if (require.main === module) main();
 module.exports = {
   run,
   isStaleSnapshot,
-  snapshotAndTrend,
+  runWithTrend,
   buildRollup,
   readMachineData,
   mergeUsageModel,

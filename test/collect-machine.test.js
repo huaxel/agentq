@@ -10,8 +10,7 @@ const {
   freshEnough,
   reuseFreshBundle,
   shouldSyncGit,
-  collectionMode,
-  hasUsableGraphResult,
+  hasUsableTokscaleResult,
   assignRecordIds,
 } = require('../src/roi-tracker/collect/machine.js');
 
@@ -69,16 +68,6 @@ function makeConflictingMachines(root) {
   return { machineA, machineB, relFile };
 }
 
-test('daily tokscale mode is recognized as one provider-aware graph scan', () => {
-  assert.deepEqual(collectionMode([], {}), { tokscale: false, graph: false });
-  assert.deepEqual(collectionMode(['--tokscale'], {}), { tokscale: true, graph: false });
-  assert.deepEqual(collectionMode(['--tokscale', '--daily'], {}), { tokscale: true, graph: true });
-  assert.deepEqual(collectionMode([], { VALUE_RUN_SOURCE: 'tokscale-graph' }), {
-    tokscale: true,
-    graph: true,
-  });
-});
-
 test('usage record IDs are deterministic and distinguish repeated equal rows', () => {
   const rows = [
     { date: '2026-08-09', model: 'same', inputTokens: 1, cost: 0.5 },
@@ -94,14 +83,15 @@ test('usage record IDs are deterministic and distinguish repeated equal rows', (
   assert.match(repaired[0].recordId, /^[a-f0-9]{24}$/);
 });
 
-test('graph mode skips fallback only for dated model data', () => {
-  assert.equal(hasUsableGraphResult(null), false);
-  assert.equal(hasUsableGraphResult({ models: {}, records: [] }), false);
-  assert.equal(hasUsableGraphResult({ models: { m: {} }, records: [{ date: null }] }), false);
-  assert.equal(
-    hasUsableGraphResult({ models: { m: {} }, records: [{ date: '2026-08-01' }] }),
-    true,
-  );
+test('both Tokscale modes need model data, but only graph needs dates', () => {
+  for (const source of ['tokscale', 'tokscale-graph']) {
+    assert.equal(hasUsableTokscaleResult(null, source), false);
+    assert.equal(hasUsableTokscaleResult({ models: {}, records: [] }, source), false);
+  }
+  const undated = { models: { m: {} }, records: [{ date: null }] };
+  assert.equal(hasUsableTokscaleResult(undated, 'tokscale'), true);
+  assert.equal(hasUsableTokscaleResult(undated, 'tokscale-graph'), false);
+  assert.equal(hasUsableTokscaleResult({ ...undated, records: [{ date: '2026-08-01' }] }, 'tokscale-graph'), true);
 });
 
 test('git synchronization is off by default and requires an explicit flag', () => {
@@ -141,10 +131,28 @@ test('syncToGit recovers from a conflicting rebase instead of leaving the repo w
 test('freshEnough ignores a bundle collected for a different --since window', () => {
   const root = tmpdir();
   const bundlePath = path.join(root, 'bundle.json');
-  fs.writeFileSync(bundlePath, JSON.stringify({ generatedAt: new Date().toISOString(), since: '20260501' }));
+  fs.writeFileSync(bundlePath, JSON.stringify({ generatedAt: new Date().toISOString(), since: '20260501', valueRunSource: 'ccusage', usageRecords: [{ model: 'test-model', cost: 0 }] }));
 
-  assert.equal(freshEnough(bundlePath, 15, '20260501'), true, 'same since window should be reusable');
-  assert.equal(freshEnough(bundlePath, 15, '20260701'), false, 'a different since window must not be reused');
+  assert.equal(freshEnough(bundlePath, 15, '20260501', 'ccusage'), true, 'same since window should be reusable');
+  assert.equal(freshEnough(bundlePath, 15, '20260701', 'ccusage'), false, 'a different since window must not be reused');
+});
+
+test('fresh bundle reuse rejects empty or invalid data before considering sync', (t) => {
+  const root = tmpdir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bundlePath = path.join(root, 'bundle.json');
+  const since = '20260501';
+  const options = {
+    bundlePath, maxAgeMin: 15, since, source: 'ccusage',
+    sync: () => assert.fail('must not sync an invalid bundle'),
+  };
+  const metadata = { generatedAt: new Date().toISOString(), since, valueRunSource: 'ccusage' };
+  for (const data of [null, metadata, {
+    ...metadata, usageRecords: [{ model: 'test-model', cost: 'not a number' }],
+  }]) {
+    fs.writeFileSync(bundlePath, JSON.stringify(data));
+    assert.equal(reuseFreshBundle(['--sync-git'], options), false);
+  }
 });
 
 test('an explicit sync is honored when a fresh bundle skips collection', () => {
@@ -153,12 +161,15 @@ test('an explicit sync is honored when a fresh bundle skips collection', () => {
   fs.writeFileSync(bundlePath, JSON.stringify({
     generatedAt: new Date().toISOString(),
     since: '20260501',
+    valueRunSource: 'ccusage',
+    valueRun: { go: 1 },
   }));
   const synced = [];
   const options = {
     bundlePath,
     maxAgeMin: 15,
     since: '20260501',
+    source: 'ccusage',
     rel: 'data/usage-imports/test.json',
     sync: rel => synced.push(rel),
   };
@@ -175,8 +186,10 @@ test('freshEnough still honors max-age for a matching since window', () => {
   fs.writeFileSync(bundlePath, JSON.stringify({
     generatedAt: new Date(Date.now() - 60 * 60_000).toISOString(), // 1h old
     since: '20260501',
+    valueRunSource: 'ccusage',
+    valueRun: { go: 1 },
   }));
 
-  assert.equal(freshEnough(bundlePath, 15, '20260501'), false, 'stale by age even with a matching window');
-  assert.equal(freshEnough(bundlePath, 120, '20260501'), true, 'fresh enough within a longer max-age');
+  assert.equal(freshEnough(bundlePath, 15, '20260501', 'ccusage'), false, 'stale by age even with a matching window');
+  assert.equal(freshEnough(bundlePath, 120, '20260501', 'ccusage'), true, 'fresh enough within a longer max-age');
 });

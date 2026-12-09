@@ -3,9 +3,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   parseGraphJson,
-  aggregateDatedModels,
   graphArgs,
 } = require('../src/roi-tracker/tokscale-graph-adapter.js');
+const { parseTokscaleJson } = require('../src/roi-tracker/tokscale-adapter.js');
 
 // Shape mirroring `tokscale graph --json` (4.9.0) contributions.
 const graph = {
@@ -43,20 +43,28 @@ test('parseGraphJson emits dated per-day/provider/model records', () => {
   assert.ok(first.date, 'graph records must carry a date');
 });
 
+test('graph and aggregate rows normalize identically apart from date', () => {
+  const date = '2026-05-06';
+  const tokens = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, reasoning: 5 };
+  const entries = [
+    { client: 'pi', model: 'gpt-5.5', provider: 'openai-codex', ...tokens, messageCount: 6, cost: 0.25 },
+    { model: 'gpt-5.5' },
+  ];
+  const clients = [
+    { client: 'pi', modelId: 'gpt-5.5', providerId: 'openai-codex', tokens, messages: 6, cost: 0.25 },
+    { modelId: 'gpt-5.5' },
+  ];
+  assert.deepEqual(
+    parseGraphJson({ contributions: [{ date, clients }] }),
+    parseTokscaleJson({ entries }).map(record => ({ date, ...record })),
+  );
+});
+
 test('parseGraphJson tolerates malformed/empty input', () => {
   assert.deepEqual(parseGraphJson({}), []);
   assert.deepEqual(parseGraphJson({ contributions: [{ date: 'x', clients: [null, { modelId: '' }, { modelId: 5 }] }, {}] }), []);
   // a day with no clients array is fine
   assert.deepEqual(parseGraphJson({ contributions: [{ date: '2026-05-06' }] }), []);
-});
-
-test('aggregateDatedModels merges per-model totals with a day count', () => {
-  const models = aggregateDatedModels(parseGraphJson(graph));
-  const gpt = models['gpt-5-5'];
-  assert.equal(gpt.cost, 2.0); // 1.25 + 0.75
-  assert.equal(gpt.tokens, 3800); // 1000+500+200 + 2000+100
-  assert.equal(gpt.days, 2); // appeared on both days
-  assert.equal(models['claude-opus-4-8'].days, 1);
 });
 
 test('graphArgs builds --since with ISO date and client filter', () => {

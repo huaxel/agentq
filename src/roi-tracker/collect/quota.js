@@ -17,7 +17,8 @@ const { execFile, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { homedir } = require('os');
-const { homeDataPath, loadRoiConfig } = require('../../lib/home.js');
+const { homeDataPath, homeLoadOptional, loadRoiConfig } = require('../../lib/home.js');
+const { snapshotWriteDecision } = require('./snapshot-write.js');
 const { subscriptionStatus } = require('../../lib/subscriptions.js');
 const { fetchCursorQuotaEntry, fetchCommandCodeQuotaEntry, fetchXaiQuotaEntry, fetchMistralQuotaEntry } = require('../../lib/provider-usage.js');
 
@@ -476,26 +477,6 @@ async function run() {
   return { generatedAt: new Date().toISOString(), paths, errors, inactive: [...new Set(inactive)].sort() };
 }
 
-function readPreviousPaths() {
-  try {
-    const prev = JSON.parse(fs.readFileSync(homeDataPath('quota.json'), 'utf8'));
-    return prev && prev.paths ? prev.paths : null;
-  } catch { return null; }
-}
-
-// Decide what a collection result may do to data/quota.json. Same rule as
-// pricing: an all-failure run must never wipe last-known quota — and here
-// the stakes are higher, because an all-failure stub would erase the only
-// evidence routing has, so an empty file would strand every 'auto' task.
-// Returns 'write' (new data), 'keep' (empty result,
-// previous exists), or 'empty' (empty result, nothing previous).
-function resolveQuotaWrite(prevPaths, nextPaths) {
-  const nextKeys = nextPaths ? Object.keys(nextPaths).length : 0;
-  if (nextKeys > 0) return 'write';
-  const prevKeys = prevPaths ? Object.keys(prevPaths).length : 0;
-  return prevKeys > 0 ? 'keep' : 'empty';
-}
-
 // Merge a partial collection over last-known quota: providers that failed
 // this run keep their previous windows with their original timestamps (so
 // downstream freshness checks still age them out). Without this, one flaky
@@ -520,8 +501,8 @@ async function main() {
   if (result.errors.length) console.error('  skipped:', result.errors.join('; '));
   if (result.inactive?.length) console.error('  not queried (no active subscription):', result.inactive.join(', '));
   if (process.argv.includes('--dry-run')) return result;
-  const prevPaths = readPreviousPaths();
-  const decision = resolveQuotaWrite(prevPaths, result.paths);
+  const prevPaths = homeLoadOptional('data/quota.json')?.paths;
+  const decision = snapshotWriteDecision(prevPaths, result.paths);
   if (decision === 'keep') {
     console.error('refusing to overwrite data/quota.json with an empty result — keeping last good data');
     process.exitCode = 1;
@@ -540,4 +521,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch(err => { console.error(err.message); process.exit(1); });
-module.exports = { run, resolveQuotaWrite, mergeQuotaPaths, queriesCodexbar, NO_CODEXBAR, LOCAL_PATH_ID };
+module.exports = { run, mergeQuotaPaths, queriesCodexbar, NO_CODEXBAR, LOCAL_PATH_ID };

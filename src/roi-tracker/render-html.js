@@ -16,14 +16,7 @@ const { agentqHome, homeDataPath } = require('../lib/home.js');
 function getData() {
   const p = homeDataPath('roi-output.json');
   if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf8'));
-  // run() alone doesn't attach `trend` (only pipeline.js's own main() does,
-  // via snapshotAndTrend) — do the same here so a direct render-html.js
-  // invocation without a prior pipeline run still gets the trend chart and
-  // still writes today's snapshot, instead of silently doing neither.
-  const pipeline = require('./pipeline.js');
-  const out = pipeline.run();
-  out.trend = pipeline.snapshotAndTrend(out);
-  return out;
+  return require('./pipeline.js').runWithTrend();
 }
 
 const fmt = (v, d = 3) => v == null ? '—' : (typeof v === 'number' ? v.toFixed(d) : String(v));

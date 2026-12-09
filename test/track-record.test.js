@@ -2,9 +2,9 @@
 
 /**
  * Track records: the pure fold (weights, tier inheritance, key resolution,
- * verify_failed override), the Wilson bound, and the one routing effect the
- * record has — it can make an unscored model eligible, and it never reorders a
- * scored one.
+ * verify_failed override), the Wilson bounds, and the two routing effects the
+ * record has: it can make an unscored model eligible, and among choices that
+ * already tie on cost and window it orders them by this user's own outcomes.
  *
  * Synthetic rows only; no clock, no database.
  */
@@ -21,6 +21,7 @@ const {
   VERDICT_WEIGHTS,
   buildTrackRecords,
   eligibilityReason,
+  evidenceRank,
   keyResolver,
   qualifies,
   recordCell,
@@ -32,6 +33,7 @@ const {
   trackRecordStats,
   verdictWeight,
   wilsonLowerBound,
+  wilsonUpperBound,
 } = require('../src/core/track-record.js');
 const { rank, recommend } = require('../src/core/routing.js');
 
@@ -242,7 +244,10 @@ test('the record cell and the reason sentences read as documented', () => {
   const record = { n: 6, accepted: 6, withFixes: 0, rejected: 0, rate: 1, lowerBound: 0.6096 };
   assert.equal(recordCell(record), '6/6');
   assert.equal(recordCell(null), '—');
-  assert.equal(trackRecordReason(record, 'big'), 'track record 6/6 at big');
+  assert.equal(
+    trackRecordReason(record, 'big'),
+    'track record 6/6 at big (95% interval 0.61-1.00, undecided against the 0.70 bar)',
+  );
   assert.equal(
     eligibilityReason({ ...record, n: 11, accepted: 11, lowerBound: wilsonLowerBound(11, 11) }, 'medium'),
     'track record 11/11 accepted at medium (lower bound 0.74 >= 0.70)',
@@ -381,10 +386,19 @@ test('stats rows carry needed against the policy they were given', () => {
 
   // No other row field moved, and the row shape is still the documented one.
   const [row] = trackRecordStats(records).records;
-  assert.deepEqual(Object.keys(row), ['model', 'tier', 'n', 'accepted', 'withFixes', 'rejected', 'rate', 'lowerBound', 'needed']);
+  assert.deepEqual(
+    Object.keys(row),
+    ['model', 'tier', 'n', 'accepted', 'withFixes', 'rejected', 'rate', 'lowerBound', 'upperBound', 'needed'],
+  );
   assert.deepEqual(
     { ...row, needed: null },
-    { model: 'deepseek-v4-1-flash', tier: 'medium', ...record, needed: null },
+    {
+      model: 'deepseek-v4-1-flash',
+      tier: 'medium',
+      ...record,
+      upperBound: wilsonUpperBound(6, 6),
+      needed: null,
+    },
   );
 });
 
@@ -429,7 +443,7 @@ test('needed says 0 exactly when the record unlocks, for every threshold that ca
   }
 });
 
-// --- Routing: the one effect a record has ---
+// --- Ordering: the evidence a record carries ---
 
 function catalogEntry(id, overrides = {}) {
   return {
@@ -519,7 +533,10 @@ test('a scored model keeps its order and gains the record plus a reason', () => 
   assert.deepEqual(result.choices.map((choice) => choice.id), ['beta', 'alpha'], 'cost order is unchanged');
   const alpha = result.choices.find((choice) => choice.id === 'alpha');
   assert.equal(alpha.trackRecord.n, 5);
-  assert.ok(alpha.reasons.includes('track record 4/5 at big'), alpha.reasons.join(' | '));
+  assert.ok(
+    alpha.reasons.some((reason) => reason.startsWith('track record 4/5 at big')),
+    alpha.reasons.join(' | '),
+  );
   const beta = result.choices.find((choice) => choice.id === 'beta');
   assert.equal(beta.trackRecord, null);
 });
@@ -564,7 +581,120 @@ test('allowUnscored keeps its meaning alongside records', () => {
   });
   assert.equal(result.choices.length, 1);
   assert.ok(result.choices[0].reasons.includes('unscored: allowed, intelligence unknown'));
-  assert.ok(result.choices[0].reasons.includes('track record 0/1 at medium'));
+  assert.ok(
+    result.choices[0].reasons.some((reason) => reason.startsWith('track record 0/1 at medium')),
+    result.choices[0].reasons.join(' | '),
+  );
+});
+
+test('the upper bound mirrors the lower one: it brackets the rate and tightens with n', () => {
+  assert.equal(wilsonUpperBound(0, 0), 1, 'nothing to rule out');
+  for (const n of [1, 5, 10, 40, 100]) {
+    for (const successes of [0, n / 2, n]) {
+      const lower = wilsonLowerBound(successes, n);
+      const upper = wilsonUpperBound(successes, n);
+      assert.ok(lower <= successes / n + 1e-12, `lower above the rate ${successes}/${n}`);
+      assert.ok(upper >= successes / n - 1e-12, `upper below the rate ${successes}/${n}`);
+      assert.ok(lower >= 0 && upper <= 1);
+    }
+  }
+  assert.ok(wilsonUpperBound(5, 10) < wilsonUpperBound(5, 5), 'more data is a tighter interval');
+});
+
+test('evidenceRank stays undecided until the bar can be decided either way', () => {
+  const record = (accepted, rejected) => ({
+    n: accepted + rejected,
+    accepted,
+    withFixes: 0,
+    rejected,
+    rate: accepted + rejected === 0 ? 0 : accepted / (accepted + rejected),
+    lowerBound: wilsonLowerBound(accepted, accepted + rejected),
+  });
+  // Below minReviews the bar does not apply yet, whatever the count says.
+  assert.equal(evidenceRank(null), 0);
+  assert.equal(evidenceRank(record(0, 0)), 0);
+  assert.equal(evidenceRank(record(2, 0)), 0);
+  assert.equal(evidenceRank(record(0, 2)), 0);
+  // Enough reviews, and the lower bound clears the bar.
+  assert.equal(evidenceRank(record(11, 0)), 1);
+  assert.equal(evidenceRank(record(12, 0)), 1);
+  // Enough reviews, and no reading of the record reaches the bar.
+  assert.equal(evidenceRank(record(1, 9)), -1);
+  // Enough reviews, ambiguous interval: settles nothing.
+  assert.equal(evidenceRank(record(3, 2)), 0);
+  assert.equal(evidenceRank(record(5, 5)), 0);
+  // A with-fixes verdict is half a success here too, exactly as the fold says.
+  assert.equal(evidenceRank({ n: 12, accepted: 12, withFixes: 0, rejected: 0, rate: 1 }), 1);
+  assert.equal(evidenceRank({ n: 12, accepted: 0, withFixes: 12, rejected: 0, rate: 0.5 }), 0);
+  // The bar is the policy's, not a second constant.
+  assert.equal(evidenceRank(record(5, 0), { minLowerBound: 0.5 }), 1);
+  assert.equal(evidenceRank(record(1, 9), { minLowerBound: 0.2 }), 0, 'a lower bar is still in reach');
+  assert.equal(evidenceRank(record(1, 9), { minLowerBound: 0.5 }), -1, 'a higher bar is not');
+});
+
+test('a record that clears the bar outranks a smarter model at the same price', () => {
+  const catalog = [catalogEntry('alpha', { intelligence: 50 }), catalogEntry('beta', { intelligence: 60 })];
+  const capacity = capacityOf('codex');
+  const plain = rank({ catalog, capacity, tier: 'medium' });
+  assert.deepEqual(plain.choices.map((choice) => choice.id), ['beta', 'alpha'], 'intelligence decides when nothing is known');
+
+  const ranked = rank({
+    catalog,
+    capacity,
+    tier: 'medium',
+    trackRecords: recordsFor('alpha', 'medium', Array(12).fill('accepted')),
+  });
+  assert.deepEqual(ranked.choices.map((choice) => choice.id), ['alpha', 'beta'], "this user's accepted work decides the tie");
+  assert.match(ranked.choices[0].reasons.join(' | '), /clears the 0\.70 bar/);
+});
+
+test('a record that cannot reach the bar sinks below a model with no record', () => {
+  const catalog = [catalogEntry('alpha', { intelligence: 60 }), catalogEntry('beta', { intelligence: 50 })];
+  const ranked = rank({
+    catalog,
+    capacity: capacityOf('codex'),
+    tier: 'medium',
+    trackRecords: recordsFor('alpha', 'medium', [...Array(9).fill('rejected'), 'accepted']),
+  });
+  assert.deepEqual(ranked.choices.map((choice) => choice.id), ['beta', 'alpha']);
+  assert.match(ranked.choices[1].reasons.join(' | '), /cannot reach the 0\.70 bar/);
+});
+
+test('an undecided record reorders nothing and says so', () => {
+  const catalog = [catalogEntry('alpha', { intelligence: 50 }), catalogEntry('beta', { intelligence: 60 })];
+  const ranked = rank({
+    catalog,
+    capacity: capacityOf('codex'),
+    tier: 'medium',
+    trackRecords: recordsFor('alpha', 'medium', ['accepted', 'accepted', 'accepted', 'accepted', 'rejected']),
+  });
+  assert.deepEqual(ranked.choices.map((choice) => choice.id), ['beta', 'alpha'], '4/5 settles nothing');
+  assert.match(ranked.choices[1].reasons.join(' | '), /undecided against the 0\.70 bar/);
+});
+
+test('a record never outvotes a cheaper or sooner-resetting path', () => {
+  const proven = recordsFor('alpha', 'medium', Array(12).fill('accepted'));
+  const alpha = catalogEntry('alpha', { intelligence: 90 });
+
+  const cheaper = rank({
+    catalog: [alpha, catalogEntry('beta', { intelligence: 46, costPerMTok: 0.5 })],
+    capacity: capacityOf('codex'),
+    tier: 'medium',
+    trackRecords: proven,
+  });
+  assert.deepEqual(cheaper.choices.map((choice) => choice.id), ['beta', 'alpha'], 'cost still leads');
+
+  const capacity = new Map([
+    ['codex', { path: 'codex', state: 'available', headroomPct: 60, resetsAt: null, observedAt: NOW, stale: false, reason: null }],
+    ['other', { path: 'other', state: 'available', headroomPct: 60, resetsAt: '2026-11-08T13:00:00Z', observedAt: NOW, stale: false, reason: null }],
+  ]);
+  const earlier = rank({
+    catalog: [alpha, catalogEntry('beta', { intelligence: 46, path: 'other' })],
+    capacity,
+    tier: 'medium',
+    trackRecords: proven,
+  });
+  assert.deepEqual(earlier.choices.map((choice) => choice.id), ['beta', 'alpha'], 'the sooner reset still leads');
 });
 
 test('the review tiers are the routing tiers', () => {

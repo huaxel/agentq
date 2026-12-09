@@ -60,6 +60,12 @@ th { color: var(--fg2); font-weight: 500; font-size: 0.75rem; text-transform: up
 <div class="grid" id="stats"></div>
 <div class="grid" id="rateLimits"></div>
 <div id="approvals"></div>
+<section class="form-card">
+  <h2>Outcome reviews</h2>
+  <button type="button" class="btn" id="loadReviewInbox" onclick="loadReviewInbox(this)">Load review inbox</button>
+  <span id="reviewInboxStatus" role="status"></span>
+  <ol id="reviewInboxList" style="padding-left:1.5rem"></ol>
+</section>
 
 <div class="actions">
   <button class="btn btn-accent" onclick="toggleCreateForm()">+ New Task</button>
@@ -296,19 +302,78 @@ async function fetchData() {
   renderApprovals(tasks);
 }
 
+async function loadReviewInbox(button) {
+  const list = document.getElementById('reviewInboxList');
+  const status = document.getElementById('reviewInboxStatus');
+  button.disabled = true;
+  list.replaceChildren();
+  status.textContent = 'Loading…';
+  try {
+    const res = await authFetch('/api/reviews/inbox?limit=20');
+    if (!res.ok) throw new Error('Inbox unavailable');
+    const tasks = await res.json();
+    for (const task of tasks) {
+      const item = document.createElement('li');
+      const inspect = document.createElement('button');
+      inspect.type = 'button';
+      inspect.className = 'btn';
+      inspect.textContent = 'Inspect ' + task.id.slice(0, 8);
+      inspect.onclick = () => showTaskDetail(task.id);
+      item.append(inspect, '  ' + task.status + '  ' + (task.repo || '(no repo)') + '  ' + (task.finished_at || ''));
+      list.append(item);
+    }
+    status.textContent = tasks.length ? 'Showing ' + tasks.length + ' (oldest first, up to 20).' : 'No finished tasks awaiting review.';
+  } catch {
+    list.replaceChildren();
+    status.textContent = 'Could not load the review inbox. Try again.';
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Refresh review inbox';
+  }
+}
+
 function filterTasks(status) {
   currentFilter = status;
   fetchData();
 }
 
+// A completion report is worker-supplied data, not a verdict. Return plain
+// text for textContent; never interpolate summaries, paths or commands as HTML.
+function completionText(raw) {
+  if (raw == null) return 'No completion report recorded.';
+  let r;
+  try { r = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { r = null; }
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return 'Completion report is unreadable.';
+  const lines = [];
+  const field = (label, value) => {
+    if (typeof value !== 'string' || !value) return;
+    lines.push(label + ': ' + (value.length > 2000 ? value.slice(0, 2000) + '…' : value));
+  };
+  field('Worker summary', r.summary);
+  if (Number.isSafeInteger(r.exit)) lines.push('Executor exit: ' + r.exit);
+  const verified = r.verified === 1 || r.verified === true ? 'yes'
+    : r.verified === 0 || r.verified === false ? 'no' : 'not recorded';
+  lines.push('Reported verified: ' + verified);
+  if (r.verification && typeof r.verification === 'object') {
+    field('Verification command', r.verification.command);
+    if (Number.isSafeInteger(r.verification.exit_code)) lines.push('Verification exit: ' + r.verification.exit_code);
+    const unchanged = r.verification.artifact_unchanged;
+    lines.push('Artifact unchanged during verification: ' + (unchanged === true ? 'yes' : unchanged === false ? 'no' : 'unknown'));
+  }
+  field('Branch', r.branch);
+  field('Worktree', r.worktree);
+  field('Log path', r.log);
+  return lines.join('\\n');
+}
+
 async function showTaskDetail(id) {
   try {
     const res = await authFetch('/api/tasks/' + encodeURIComponent(id));
+    if (!res.ok) throw new Error('Task lookup returned HTTP ' + res.status);
     const data = await res.json();
     const delBtn = ['succeeded','failed','unverified','rejected'].includes(data.status)
       ? \` <button class="btn" style="font-size:0.7rem;padding:0.2rem 0.5rem;color:var(--red)" data-id="\${esc(id)}" onclick="deleteTask(this.dataset.id)">Delete</button>\`
       : '';
-    document.getElementById('detailTitle').innerHTML = 'Task ' + esc(id.slice(0, 8)) + delBtn;
     // Fetch Jules session info if this task has one
     let julesHtml = '';
     try {
@@ -354,13 +419,42 @@ async function showTaskDetail(id) {
         <div><span style="color:var(--fg2)">Approved:</span> \${data.approved_by ? esc(data.approved_by) : 'no'}</div>
       </div>
       \${data.prompt ? \`<div style="margin-bottom:1rem"><span style="color:var(--fg2)">Prompt:</span><div style="background:var(--bg3);padding:0.5rem;border-radius:0.375rem;margin-top:0.25rem;font-size:0.8rem;white-space:pre-wrap;max-height:200px;overflow:auto">\${esc(data.prompt)}</div></div>\` : ''}
+      <h4>Last recorded completion</h4>
+      <pre id="completionEvidence" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:18rem;overflow:auto;margin-bottom:1rem"></pre>
+      \${data.review_offer ? \`<form id="outcomeForm" class="form-card">
+        <p>Review for \${esc(data.review_offer.model)} at \${esc(data.review_offer.tier)} tier</p>
+        <label for="reviewVerdict">Verdict</label> <select id="reviewVerdict" name="verdict" required><option value="">Choose a verdict</option>
+          <option value="accepted">Accepted</option><option value="accepted-with-fixes">Accepted with fixes</option>
+          <option value="rejected">Rejected</option></select>
+        <label>Note (optional) <input name="note" maxlength="2000"></label>
+        <button class="btn" type="submit">Record verdict</button>
+      </form>\` : ''}
       <h4 style="color:var(--fg2);margin-bottom:0.5rem">Event Log</h4>
       <table style="font-size:0.8rem">
         <thead><tr><th>Time</th><th>Event</th><th>Details</th></tr></thead>
         <tbody>\${events || '<tr><td colspan="3" style="color:var(--fg2)">No events</td></tr>'}</tbody>
       </table>
     \`;
+    document.getElementById('detailTitle').innerHTML = 'Task ' + esc(id.slice(0, 8)) + delBtn;
     document.getElementById('detailBody').innerHTML = body;
+    document.getElementById('completionEvidence').textContent = completionText(data.result);
+    const form = document.getElementById('outcomeForm');
+    if (form) form.onsubmit = async event => {
+      event.preventDefault();
+      const button = form.querySelector('button');
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        await postJson('/api/tasks/' + encodeURIComponent(id) + '/review', {
+          revision: data.review_offer.revision, verdict: form.elements.verdict.value, note: form.elements.note.value,
+        });
+        form.textContent = 'Verdict recorded.';
+        await loadReviewInbox(document.getElementById('loadReviewInbox'));
+      } catch {
+        button.disabled = false;
+        button.textContent = 'Not confirmed. Inspect again before retrying.';
+      }
+    };
     document.getElementById('taskDetail').style.display = 'block';
     document.getElementById('taskDetail').scrollIntoView({ behavior: 'smooth' });
   } catch (e) {

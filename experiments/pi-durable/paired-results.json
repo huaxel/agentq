@@ -1,0 +1,227 @@
+{
+  "base": "f6762c74c9d9ffc1740d4c4d6a81aec480ea4ca0",
+  "node": "v24.22.3",
+  "suites": [
+    "capacity",
+    "routing",
+    "shortlist"
+  ],
+  "pairs": [
+    {
+      "round": 0,
+      "completedBeforeCrash": null,
+      "runs": [
+        {
+          "arm": "resume",
+          "ms": 393,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "restart",
+          "ms": 349,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "completedBeforeCrash": 1,
+      "runs": [
+        {
+          "arm": "resume",
+          "ms": 458,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "restart",
+          "ms": 553,
+          "modelCalls": 6,
+          "suiteRuns": 4
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "completedBeforeCrash": 2,
+      "runs": [
+        {
+          "arm": "restart",
+          "ms": 664,
+          "modelCalls": 7,
+          "suiteRuns": 5
+        },
+        {
+          "arm": "resume",
+          "ms": 471,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "completedBeforeCrash": null,
+      "runs": [
+        {
+          "arm": "restart",
+          "ms": 383,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "resume",
+          "ms": 400,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "completedBeforeCrash": 1,
+      "runs": [
+        {
+          "arm": "restart",
+          "ms": 632,
+          "modelCalls": 6,
+          "suiteRuns": 4
+        },
+        {
+          "arm": "resume",
+          "ms": 554,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "completedBeforeCrash": 2,
+      "runs": [
+        {
+          "arm": "resume",
+          "ms": 487,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "restart",
+          "ms": 683,
+          "modelCalls": 7,
+          "suiteRuns": 5
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "completedBeforeCrash": null,
+      "runs": [
+        {
+          "arm": "resume",
+          "ms": 386,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "restart",
+          "ms": 373,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "completedBeforeCrash": 1,
+      "runs": [
+        {
+          "arm": "resume",
+          "ms": 462,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "restart",
+          "ms": 614,
+          "modelCalls": 6,
+          "suiteRuns": 4
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "completedBeforeCrash": 2,
+      "runs": [
+        {
+          "arm": "restart",
+          "ms": 764,
+          "modelCalls": 7,
+          "suiteRuns": 5
+        },
+        {
+          "arm": "resume",
+          "ms": 539,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "completedBeforeCrash": null,
+      "runs": [
+        {
+          "arm": "restart",
+          "ms": 385,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "resume",
+          "ms": 383,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "completedBeforeCrash": 1,
+      "runs": [
+        {
+          "arm": "restart",
+          "ms": 593,
+          "modelCalls": 6,
+          "suiteRuns": 4
+        },
+        {
+          "arm": "resume",
+          "ms": 492,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "completedBeforeCrash": 2,
+      "runs": [
+        {
+          "arm": "resume",
+          "ms": 497,
+          "modelCalls": 4,
+          "suiteRuns": 3
+        },
+        {
+          "arm": "restart",
+          "ms": 586,
+          "modelCalls": 7,
+          "suiteRuns": 5
+        }
+      ]
+    }
+  ]
+}

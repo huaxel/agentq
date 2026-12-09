@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "arms": {
+    "baseline": {
+      "configurationSha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+    },
+    "candidate": {
+      "configurationSha256": "dda18a0e21ae47c53b4309434cbc02ae8bf764fa83a6defbb719431242722aa7"
+    }
+  },
+  "cases": [
+    {
+      "id": "export-flag",
+      "split": "development",
+      "baseCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inputSha256": "6ebda3050fcc8aa1a1f7e7e83784fdaca8c6fdd96e8a628a0262ead86c0138e8",
+      "checkSha256": "6b59438b8f76e7d08d88e1b20c63d0bca06457e7e3da44b275e3d58752a86adc"
+    },
+    {
+      "id": "empty-export",
+      "split": "holdout",
+      "baseCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inputSha256": "e7dfb85781082e4c92e5324ab2d719f8c6e56f5ef8ad980742e836cc9bfd8c61",
+      "checkSha256": "cf8e3aecf2a9f2a789f4e779905c30dd18f2e29f6c67bc86a0cf091f64d965c9"
+    },
+    {
+      "id": "date-format",
+      "split": "holdout",
+      "baseCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inputSha256": "36fe9f252462bbd0d78776bb6c29745702893d25f859e1bf2fd3403c6b51b3eb",
+      "checkSha256": "149e1667d0b6c396e692c2582bed717490737aa411c0ca43b7918bddde75812c"
+    }
+  ]
+}

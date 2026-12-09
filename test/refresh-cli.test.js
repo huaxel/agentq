@@ -62,6 +62,13 @@ test('refresh --no-collect exits non-zero for an invalid --since date', () => {
   assert.match(stderr, /Invalid date format/);
 });
 
+test('refresh rejects --since without a date before running the pipeline', () => {
+  const { exitCode, stderr } = runRefresh(['--no-collect', '--since']);
+  assert.equal(exitCode, 1);
+  assert.match(stderr, /--since flag provided but no value follows it/);
+  assert.doesNotMatch(stderr, /scoring pipeline/);
+});
+
 test('collectMachineArgs defaults to reusing a fresh bundle', () => {
   assert.deepEqual(collectMachineArgs([], {}), ['--max-age-min', '15']);
   assert.deepEqual(collectMachineArgs([], { REFRESH_MAX_AGE_MINUTES: '30' }), ['--max-age-min', '30']);
@@ -71,7 +78,7 @@ test('collectMachineArgs defaults to reusing a fresh bundle', () => {
 test('collectMachineArgs forwards freshness and git flags to collect-machine', () => {
   assert.deepEqual(
     collectMachineArgs(['--since', '2026-06-01', '--max-age-min', '60', '--sync-git']),
-    ['--since', '2026-06-01', '--max-age-min', '60', '--sync-git'],
+    ['--since', '20260601', '--max-age-min', '60', '--sync-git'],
   );
   assert.deepEqual(
     collectMachineArgs(['--no-git'], {}),
@@ -83,12 +90,13 @@ test('collectMachineArgs forwards tokscale and daily flags to collect-machine', 
   assert.deepEqual(collectMachineArgs(['--tokscale'], {}), ['--max-age-min', '15', '--tokscale']);
   assert.deepEqual(collectMachineArgs(['--tokscale', '--daily'], {}), ['--max-age-min', '15', '--tokscale', '--daily']);
   // --daily without --tokscale is meaningless; still forwarded as passed
-  assert.deepEqual(collectMachineArgs(['--daily', '--fresh'], {}), ['--daily']);
+  assert.deepEqual(collectMachineArgs(['--daily', '--fresh'], {}), ['--max-age-min', '0', '--daily']);
 });
 
 test('collectMachineArgs --fresh disables bundle reuse', () => {
-  assert.deepEqual(collectMachineArgs(['--fresh'], {}), []);
-  assert.deepEqual(collectMachineArgs(['--fresh', '--max-age-min', '60'], {}), []);
+  const env = { USAGE_BUNDLE_MAX_AGE_MINUTES: '45', REFRESH_MAX_AGE_MINUTES: '30' };
+  assert.deepEqual(collectMachineArgs(['--fresh'], env), ['--max-age-min', '0']);
+  assert.deepEqual(collectMachineArgs(['--fresh', '--max-age-min', '60'], env), ['--max-age-min', '0']);
 });
 
 test('collectMachineArgs rejects invalid max age values', () => {

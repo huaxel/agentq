@@ -209,9 +209,7 @@ function makeRebuild(state, { htmlPath = dashboardPath() } = {}) {
         }
       } catch (e) { log('pricing refresh failed (keeping last):', e.message); }
       // Score + render from the synced data.
-      const pipeline = require('./pipeline.js');
-      const out = pipeline.run();
-      out.trend = pipeline.snapshotAndTrend(out); // also writes today's data/snapshots/<date>.json
+      const out = require('./pipeline.js').runWithTrend();
       atomicWriteFile(homeDataPath('roi-output.json'), JSON.stringify(out, null, 2));
       atomicWriteFile(htmlPath, require('./render-html.js').page(out));
       state.lastBuilt = new Date().toISOString();

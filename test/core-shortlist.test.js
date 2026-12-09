@@ -71,8 +71,8 @@ test('four distinct winners give four options in role order', () => {
     choice('smart', { costPerMTok: 5, intelligence: 90 }),
     // expiring: the only path with a reset time.
     choice('soon', { costPerMTok: 3, intelligence: 50, headroomPct: 25, resetsAt: SOON, pace: behind(20) }),
-    // best-value: the best intelligence per dollar among what is left.
-    choice('value', { costPerMTok: 2, intelligence: 60 }),
+    // best-value: the best intelligence per dollar (60 / 1.25 > 40 / 1).
+    choice('value', { costPerMTok: 1.25, intelligence: 60 }),
   ]);
   assert.deepEqual(options.map((option) => option.id), ['cheap', 'smart', 'soon', 'value']);
   assert.deepEqual(options.map((option) => option.roles), [
@@ -222,6 +222,8 @@ test('an option carries the RankedChoice fields a caller weighs', () => {
     roles: ['cheapest', 'smartest', 'expiring', 'best-value'],
     intelligence: 53.95,
     intelligenceSource: 'aa-estimate',
+    aaIndex: null,
+    calibration: null,
     costPerMTok: 0.1234,
     costSource: 'aa-price',
     costBasis: null,
@@ -239,7 +241,7 @@ test('an option carries the RankedChoice fields a caller weighs', () => {
 
 test('unscored and unpriced choices still get an option, without inventing data', () => {
   const options = shortlist([choice('unscored', { intelligence: null, intelligenceSource: null, costPerMTok: null })]);
-  assert.deepEqual(options[0].roles, ['cheapest']);
+  assert.deepEqual(options[0].roles, [ALTERNATIVE_ROLE]);
   assert.equal(options[0].intelligence, null);
   assert.equal(options[0].costPerMTok, null);
 });
@@ -255,7 +257,8 @@ test('remaining slots are filled in rank order with role alternative', () => {
   const options = shortlist(ranked);
   assert.equal(options.length, 4);
   assert.deepEqual(options.map((option) => option.id), ['a', 'b', 'c', 'd']);
-  assert.deepEqual(rolesById(options).c, ['best-value']);
+  assert.deepEqual(rolesById(options).a, ['cheapest', 'best-value']);
+  assert.deepEqual(rolesById(options).c, [ALTERNATIVE_ROLE]);
   assert.deepEqual(rolesById(options).d, [ALTERNATIVE_ROLE]);
 });
 
@@ -313,5 +316,32 @@ test('options are a subset of the choices, with unique ids and at most max roles
     const positions = options.map((option) => ROLE_ORDER.indexOf(option.roles[0]));
     const named = positions.filter((position) => position !== -1);
     assert.deepEqual(named, [...named].sort((a, b) => a - b), `round ${round}: role order`);
+  }
+});
+
+test('price roles agree with an independent cost/value oracle on three-choice catalogs', () => {
+  // Cross missing, free and paid costs with missing and tied scores. The
+  // adjusted price deliberately disagrees with list price for one input.
+  const domain = [null, 0, 1, 3].flatMap(price => [null, 20, 60].map(intelligence => ({ price, intelligence })));
+  for (const a of domain) for (const b of domain) for (const c of domain) {
+    const rows = [a, b, c];
+    const options = shortlist(rows.map(({ price, intelligence }, i) => choice(String(i), {
+      costPerMTok: i === 1 && price !== null ? 10 : price, effectiveCostPerMTok: price, intelligence,
+    })));
+    const prices = rows.filter(r => r.price !== null);
+    const paid = prices.filter(r => r.intelligence !== null && r.price > 0);
+    const pool = paid.length ? paid : prices.filter(r => r.intelligence !== null);
+    const cheapest = options.filter(o => o.roles.includes('cheapest'));
+    const value = options.filter(o => o.roles.includes('best-value'));
+    assert.equal(cheapest.length, prices.length ? 1 : 0);
+    assert.equal(value.length, pool.length ? 1 : 0);
+    if (cheapest.length) assert.equal(rows[cheapest[0].id].price, Math.min(...prices.map(r => r.price)));
+    if (value.length) {
+      const winner = rows[value[0].id];
+      assert.ok(pool.includes(winner));
+      // Cross multiplication avoids copying the production ratio comparator.
+      assert.ok(pool.every(r => paid.length ? winner.intelligence * r.price >= r.intelligence * winner.price
+        : winner.intelligence >= r.intelligence));
+    }
   }
 });

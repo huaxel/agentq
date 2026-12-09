@@ -87,7 +87,7 @@ Environment:
   AGENTQ_MCP_WRITE=1       Enable the write tools (same as --allow-write)
 
 Read tools: capacity_overview, list_models, recommend_model, recommend_for_task,
-path_gaps, track_records, list_tasks, get_task, dispatch_status.
+path_gaps, track_records, review_costs, review_inbox, list_tasks, get_task, dispatch_status.
 Write tools (only with --allow-write or AGENTQ_MCP_WRITE=1): enqueue_task,
 claim_task, complete_task, review_task, dispatch_task.
 
@@ -262,6 +262,8 @@ const deps = {
   getPathGaps: () => coreFunction('getPathGaps')(),
   recommend: recommendWithHealth,
   getPathHealth: () => pathHealthStore().loadPathHealth(taskDbHandle()),
+  getReviewInbox: limit => withTaskDb(db => require('../src/queue/review-inbox.js').queryReviewInbox(db, limit)),
+  getReviewCosts: () => withTaskDb(require('../src/queue/review-costs.js').queryReviewCosts),
   getTrackRecords: () => trackRecordStore().loadTrackRecords(taskDbHandle()),
   // The policy routing uses: `recommend` loads it from the effective ROI config
   // inside the core, and this is that same call.

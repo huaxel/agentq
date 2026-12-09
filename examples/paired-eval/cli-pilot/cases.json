@@ -1,0 +1,26 @@
+[
+  {
+    "id": "cli-help",
+    "split": "development",
+    "baseCommit": "b1aac7ce2183cd25a3ba73d2f71601e4c011fb0f",
+    "inputSha256": "c59b32b81f14f950a736bc9eb109c206d04c82ef0f42a44228f60cc445524153",
+    "checkSha256": "9d897b90c5013e0763402fdd83cc515486ee37dcd923988cbfdf3cfeb7b4ee71",
+    "referenceCommit": "43d4e56783f3a45f991bc46404e879a0ae2230bf"
+  },
+  {
+    "id": "status-table",
+    "split": "holdout",
+    "baseCommit": "a7dd3bfe8db3379161aea1c5604ce1dc8427d8d7",
+    "inputSha256": "ac246a87e6feef6bf9c5e3fefd2a98b5cc0a82b905356350e39ea9b628dcc334",
+    "checkSha256": "a5473079bbca56c87eb99e7ddf3b8f2063429e8215d1de11f6ad4bd938e98943",
+    "referenceCommit": "8651439450c41aaea2b673ff07762368531f6818"
+  },
+  {
+    "id": "status-active",
+    "split": "holdout",
+    "baseCommit": "8651439450c41aaea2b673ff07762368531f6818",
+    "inputSha256": "259efe79609e321d9e14b7ab8bc895f1ad947910e039c4a9b2689c18a38ebdae",
+    "checkSha256": "b365588d99254f2ee87c55accb57163b4eebbc3abdc9d4cd81bc4e904c2c330f",
+    "referenceCommit": "b42890aa1466efa0e3b9c03cb67e6c45a6e6ae82"
+  }
+]

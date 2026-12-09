@@ -22,7 +22,9 @@
  * before trusting it — tokscale sees Claude Code sessions that pinned-offline
  * ccusage misses, so totals WILL differ (usually higher).
  */
-const { getTokscaleUsageAsync, aggregateRecords } = require('../tokscale-adapter.js');
+const { getTokscaleRecords, aggregateRecords } = require('../tokscale-adapter.js');
+const { tokenCost } = require('../token-cost.js');
+const { tokensOf } = require('../usage-tokens.js');
 const { getTokscaleGraphAsync } = require('../tokscale-graph-adapter.js');
 const { normalizeProvider } = require('../../lib/pi-session-scanner.js');
 
@@ -54,15 +56,16 @@ function pathIdForRecord(r, config) {
 
 /**
  * Route normalized tokscale records (from the adapter) to per-agent and
- * per-path totals. Pure — no I/O, fully testable.
+ * per-path totals and provider rows for the machine bundle.
  * @param {Array} records  adapter-normalized records (client, provider, model, cost, …)
  * @param {object} config  roi.config.json
- * @returns {{ perAgent: Object, perPath: Object, unmapped: Array, totalCost: number }}
+ * @returns {{ perAgent: Object, perPath: Object, unmapped: Array, providerRecords: Array, totalCost: number }}
  */
 function routeRecords(records, config) {
   const perAgent = {};
   const perPath = {};
   const unmapped = [];
+  const providerRecords = [];
   let totalCost = 0;
   for (const r of records) {
     const cost = r.cost || 0;
@@ -71,10 +74,23 @@ function routeRecords(records, config) {
     const pathId = pathIdForRecord(r, config);
     if (pathId) perPath[pathId] = (perPath[pathId] || 0) + cost;
     else unmapped.push(r);
+    providerRecords.push({
+      date: r.date ?? null, // Aggregate scans have no date.
+      pathId,
+      origin: 'tokscale',
+      provider: r.provider || 'unknown',
+      model: r.model,
+      cost,
+      tokens: tokensOf(r),
+      inputTokens: r.inputTokens || 0,
+      outputTokens: r.outputTokens || 0,
+      cacheReadTokens: r.cacheReadTokens || 0,
+      cacheWriteTokens: r.cacheWriteTokens || 0,
+    });
   }
   for (const [k, v] of Object.entries(perPath)) perPath[k] = Math.round(v * 100) / 100;
   for (const [k, v] of Object.entries(perAgent)) perAgent[k] = Math.round(v * 100) / 100;
-  return { perAgent, perPath, unmapped, totalCost: Math.round(totalCost * 100) / 100 };
+  return { perAgent, perPath, unmapped, providerRecords, totalCost: Math.round(totalCost * 100) / 100 };
 }
 
 /**
@@ -97,32 +113,9 @@ function repriceZeroCost(records, config) {
     if ((r.cost || 0) > 0) return r;
     const ov = overrides[r.model] || overrides[r.model?.toLowerCase()];
     if (!ov) return r;
-    const inp = r.inputTokens || 0, out = r.outputTokens || 0;
-    const cr = r.cacheReadTokens || 0, cw = r.cacheWriteTokens || 0;
-    const cost = (inp * (ov.input || 0) + out * (ov.output || 0) + cr * (ov.cache || ov.input || 0) + cw * (ov.input || 0)) / 1e6;
+    const cost = tokenCost(r, ov);
     return cost > 0 ? { ...r, cost } : r;
   });
-}
-
-/**
- * Provider-attributed records for machine bundles (pipeline per-path merge).
- * In aggregate ('tokscale') mode `date` is null (no per-day granularity); in
- * daily ('tokscale-graph') mode each record carries its real `date`.
- */
-function providerRecordsFrom(records, config) {
-  return records.map(r => ({
-    date: r.date ?? null,
-    pathId: pathIdForRecord(r, config),
-    origin: 'tokscale',
-    provider: r.provider || 'unknown',
-    model: r.model,
-    cost: r.cost || 0,
-    tokens: (r.inputTokens || 0) + (r.outputTokens || 0) + (r.cacheReadTokens || 0) + (r.cacheWriteTokens || 0),
-    inputTokens: r.inputTokens || 0,
-    outputTokens: r.outputTokens || 0,
-    cacheReadTokens: r.cacheReadTokens || 0,
-    cacheWriteTokens: r.cacheWriteTokens || 0,
-  }));
 }
 
 /**
@@ -133,31 +126,40 @@ function providerRecordsFrom(records, config) {
  * @returns {Promise<{perAgent, perPath, errors, timings, attempted, records,
  *   providerRecords, models, totalCost, source, concurrency}>}
  */
-async function collectTokscaleValueRun(since, config, opts = {}) {
+function collectTokscaleValueRun(since, config, opts = {}) {
+  return collectValueRun(since, config, opts, 'tokscale', getTokscaleRecords);
+}
+
+// Dated rows feed Strategy A and the daily CSV export.
+function collectTokscaleGraphValueRun(since, config, opts = {}) {
+  return collectValueRun(since, config, opts, 'tokscale-graph', getTokscaleGraphAsync);
+}
+
+async function collectValueRun(since, config, opts, source, defaultAdapter) {
   const started = Date.now();
-  const adapter = opts.adapter || getTokscaleUsageAsync;
+  const adapter = opts.adapter || defaultAdapter;
   const errors = [];
   let result;
   try {
     result = await adapter(since, opts.tokscaleOpts || {});
   } catch (e) {
-    errors.push(`tokscale: ${e.message}`);
+    errors.push(`${source}: ${e.message}`);
   }
   const ms = Date.now() - started;
   if (!result || !result.available || !Array.isArray(result.records)) {
-    if (result?.error) errors.push(`tokscale: ${result.error}`);
-    else if (!result) errors.push('tokscale: no result from adapter');
+    if (result?.error) errors.push(`${source}: ${result.error}`);
+    else if (!result) errors.push(`${source}: no result from adapter`);
     return {
       perAgent: {}, perPath: {}, errors, timings: { tokscale: ms },
       attempted: [], records: [], providerRecords: [], models: {}, totalCost: 0,
-      source: 'tokscale', concurrency: 1,
+      source, concurrency: 1,
     };
   }
   const resp = repriceZeroCost(result.records, config);
-  const { perAgent, perPath, unmapped, totalCost } = routeRecords(resp, config);
+  const { perAgent, perPath, unmapped, providerRecords, totalCost } = routeRecords(resp, config);
   if (unmapped.length) {
     const first = unmapped[0];
-    errors.push(`tokscale: ${unmapped.length} records unmapped to a path (e.g. ${first.model} via provider '${first.provider || '?'}' client '${first.client || '?'}')`);
+    errors.push(`${source}: ${unmapped.length} records unmapped to a path (e.g. ${first.model} via provider '${first.provider || '?'}' client '${first.client || '?'}')`);
   }
   // Per-model aggregate from the SAME scan, shaped like usage.js aggregateRecords
   // (models keyed by modelKey with model/cost/tokens/…). In tokscale mode this
@@ -172,64 +174,12 @@ async function collectTokscaleValueRun(since, config, opts = {}) {
     timings: { tokscale: ms },
     attempted: Object.keys(perAgent),
     records: resp,
-    providerRecords: providerRecordsFrom(resp, config),
+    providerRecords,
     models,
     totalCost,
-    source: 'tokscale',
+    source,
     concurrency: 1,
   };
 }
 
-module.exports = { collectTokscaleValueRun, collectTokscaleGraphValueRun, routeRecords, providerRecordsFrom, pathIdForRecord, repriceZeroCost };
-
-/**
- * Per-DAY tokscale graph scan → value-run attribution. Dated records feed
- * the pipeline's Strategy A date-filtering and usageRecords (CSV). Inject the
- * adapter for tests.
- * @param {string} since   YYYYMMDD or YYYY-MM-DD
- * @param {object} config  roi.config.json
- * @param {object} [opts]  { adapter?: async (since, opts) => adapter result, tokscaleOpts?: {} }
- * @returns {Promise<{perAgent, perPath, errors, timings, attempted, records,
- *   providerRecords, models, totalCost, source, concurrency}>}
- */
-async function collectTokscaleGraphValueRun(since, config, opts = {}) {
-  const started = Date.now();
-  const adapter = opts.adapter || getTokscaleGraphAsync;
-  const errors = [];
-  let result;
-  try {
-    result = await adapter(since, opts.tokscaleOpts || {});
-  } catch (e) {
-    errors.push(`tokscale-graph: ${e.message}`);
-  }
-  const ms = Date.now() - started;
-  if (!result || !result.available || !Array.isArray(result.records)) {
-    if (result?.error) errors.push(`tokscale-graph: ${result.error}`);
-    else if (!result) errors.push('tokscale-graph: no result from adapter');
-    return {
-      perAgent: {}, perPath: {}, errors, timings: { tokscale: ms },
-      attempted: [], records: [], providerRecords: [], models: {}, totalCost: 0,
-      source: 'tokscale-graph', concurrency: 1,
-    };
-  }
-  const resp = repriceZeroCost(result.records, config);
-  const { perAgent, perPath, unmapped, totalCost } = routeRecords(resp, config);
-  if (unmapped.length) {
-    const first = unmapped[0];
-    errors.push(`tokscale-graph: ${unmapped.length} records unmapped to a path (e.g. ${first.model} via provider '${first.provider || '?'}' client '${first.client || '?'}')`);
-  }
-  const models = aggregateRecords(resp).models;
-  return {
-    perAgent,
-    perPath,
-    errors,
-    timings: { tokscale: ms },
-    attempted: Object.keys(perAgent),
-    records: resp,
-    providerRecords: providerRecordsFrom(resp, config),
-    models,
-    totalCost,
-    source: 'tokscale-graph',
-    concurrency: 1,
-  };
-}
+module.exports = { collectTokscaleValueRun, collectTokscaleGraphValueRun, routeRecords, pathIdForRecord, repriceZeroCost };

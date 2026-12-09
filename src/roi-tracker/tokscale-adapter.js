@@ -20,18 +20,18 @@
 
 const { runTokscaleJson, runTokscaleJsonAsync } = require('../lib/tokscale-runner.js');
 const { modelKey } = require('../lib/model-key.js');
+const { normalizeSinceDate } = require('../lib/since.js');
+const { addTokenCounts } = require('./usage-tokens.js');
 
 // tokscale accepts YYYY-MM-DD (and we verified it); normalize from the repo's
 // dash-free convention (20260501) to the dash form.
 function toTokscaleDate(since) {
-  const clean = String(since).replace(/-/g, '');
-  if (!/^\d{8}$/.test(clean)) throw new Error(`Invalid date for tokscale --since: "${since}"`);
-  const year = Number(clean.slice(0, 4));
-  const month = Number(clean.slice(4, 6));
-  const day = Number(clean.slice(6, 8));
-  const date = new Date(Date.UTC(year, month - 1, day));
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
-    throw new Error(`Invalid date for tokscale --since: "${since}"`);
+  const input = String(since);
+  let clean;
+  try {
+    clean = normalizeSinceDate(input);
+  } catch {
+    throw new Error(`Invalid date for tokscale --since: "${input}"`);
   }
   return `${clean.slice(0, 4)}-${clean.slice(4, 6)}-${clean.slice(6, 8)}`;
 }
@@ -45,6 +45,24 @@ function tokscaleArgs(since, opts = {}) {
   return args;
 }
 
+// Aggregate entries and graph clients differ on the wire, but share this
+// normalized shape. Only the graph parser adds a date.
+function normalizeTokscaleRecord({ client, provider, model, tokens, messageCount, cost }) {
+  return {
+    client: client || 'unknown',
+    provider: provider || 'unknown',
+    model,
+    modelKey: modelKey(model),
+    inputTokens: tokens?.input || 0,
+    outputTokens: tokens?.output || 0,
+    cacheReadTokens: tokens?.cacheRead || 0,
+    cacheWriteTokens: tokens?.cacheWrite || 0,
+    reasoningTokens: tokens?.reasoning || 0,
+    messageCount: messageCount || 0,
+    cost: cost || 0,
+  };
+}
+
 /**
  * Parse an already-loaded tokscale JSON object into normalized records.
  * @param {object} json  from `tokscale --json` (groupBy client,provider,model)
@@ -56,40 +74,21 @@ function parseTokscaleJson(json) {
   const records = [];
   for (const e of entries) {
     if (!e || typeof e.model !== 'string' || !e.model) continue;
-    records.push({
-      client: e.client || 'unknown',
-      provider: e.provider || 'unknown',
-      model: e.model,
-      modelKey: modelKey(e.model),
-      inputTokens: e.input || 0,
-      outputTokens: e.output || 0,
-      cacheReadTokens: e.cacheRead || 0,
-      cacheWriteTokens: e.cacheWrite || 0,
-      reasoningTokens: e.reasoning || 0,
-      messageCount: e.messageCount || 0,
-      cost: e.cost || 0,
-    });
+    records.push(normalizeTokscaleRecord({ ...e, tokens: e }));
   }
   return records;
 }
 
 /**
- * Aggregate records per model (keyed by modelKey, providers merged).
- * @returns {Object<string, {model, providers: string[], cost, tokens,
- *   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
- *   messageCount}>}
+ * Aggregate records per model (providers merged) and for the whole report.
  */
 function aggregateRecords(records) {
   const models = {};
-  let totalCost = 0;
-  let totalTokens = 0;
-  let totalMessages = 0;
+  const totals = {
+    cost: 0, tokens: 0, messages: 0,
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
+  };
   for (const r of records) {
-    const inp = r.inputTokens || 0;
-    const out = r.outputTokens || 0;
-    const cr = r.cacheReadTokens || 0;
-    const cw = r.cacheWriteTokens || 0;
-    const tokens = inp + out + cr + cw;
     // Prefer the record's own modelKey (parseTokscaleJson sets it); fall back to
     // re-deriving so callers can pass raw/synthetic records without the field.
     const key = r.modelKey || modelKey(r.model);
@@ -105,22 +104,22 @@ function aggregateRecords(records) {
       messageCount: 0,
     });
     m.providers.add(r.provider);
-    m.cost += r.cost || 0;
-    m.tokens += tokens;
-    m.inputTokens += inp;
-    m.outputTokens += out;
-    m.cacheReadTokens += cr;
-    m.cacheWriteTokens += cw;
-    m.messageCount += r.messageCount || 0;
-    totalCost += r.cost || 0;
-    totalTokens += tokens;
-    totalMessages += r.messageCount || 0;
+    const cost = r.cost || 0;
+    const messages = r.messageCount || 0;
+    m.cost += cost;
+    m.messageCount += messages;
+    addTokenCounts(m, r);
+    totals.cost += cost;
+    totals.messages += messages;
+    totals.reasoningTokens += r.reasoningTokens || 0;
+    addTokenCounts(totals, r);
   }
   for (const m of Object.values(models)) {
     m.providers = [...m.providers].sort();
     m.cost = Math.round(m.cost * 100) / 100;
   }
-  return { models, totalCost: Math.round(totalCost * 100) / 100, totalTokens, totalMessages };
+  totals.cost = Math.round(totals.cost * 100) / 100;
+  return { models, totals };
 }
 
 /**
@@ -204,58 +203,26 @@ function getTokscaleUsage(since, opts = {}) {
     return { available: false, records: [], models: {}, totals: {}, error: err.message };
   }
   const records = parseTokscaleJson(json);
-  const { models, totalCost, totalTokens, totalMessages } = aggregateRecords(records);
-  return {
-    available: true,
-    records,
-    models,
-    totals: {
-      cost: totalCost,
-      tokens: totalTokens,
-      messages: totalMessages,
-      inputTokens: sum(records, 'inputTokens'),
-      outputTokens: sum(records, 'outputTokens'),
-      cacheReadTokens: sum(records, 'cacheReadTokens'),
-      cacheWriteTokens: sum(records, 'cacheWriteTokens'),
-      reasoningTokens: sum(records, 'reasoningTokens'),
-    },
-  };
+  return { available: true, records, ...aggregateRecords(records) };
 }
 
-async function getTokscaleUsageAsync(since, opts = {}) {
+// Async consumers need records only: the machine collector reads Cursor rows
+// directly, and value-run computes totals after applying price overrides.
+async function getTokscaleRecords(since, opts = {}) {
   let json;
   try {
     json = await runTokscaleJsonAsync(tokscaleArgs(since, opts));
   } catch (err) {
-    return { available: false, records: [], models: {}, totals: {}, error: err.message };
+    return { available: false, records: [], error: err.message };
   }
-  const records = parseTokscaleJson(json);
-  const { models, totalCost, totalTokens, totalMessages } = aggregateRecords(records);
-  return {
-    available: true,
-    records,
-    models,
-    totals: {
-      cost: totalCost,
-      tokens: totalTokens,
-      messages: totalMessages,
-      inputTokens: sum(records, 'inputTokens'),
-      outputTokens: sum(records, 'outputTokens'),
-      cacheReadTokens: sum(records, 'cacheReadTokens'),
-      cacheWriteTokens: sum(records, 'cacheWriteTokens'),
-      reasoningTokens: sum(records, 'reasoningTokens'),
-    },
-  };
-}
-
-function sum(records, field) {
-  return records.reduce((acc, r) => acc + (r[field] || 0), 0);
+  return { available: true, records: parseTokscaleJson(json) };
 }
 
 module.exports = {
   getTokscaleUsage,
-  getTokscaleUsageAsync,
+  getTokscaleRecords,
   parseTokscaleJson,
+  normalizeTokscaleRecord,
   aggregateRecords,
   diffUsage,
   tokscaleArgs,

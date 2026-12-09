@@ -237,7 +237,12 @@ fi
 # `git add -A` there would otherwise commit prompt text and tool output. A
 # worktree's own git dir (`.git/worktrees/<name>/` for a linked worktree) is
 # never tracked and goes away with the worktree.
-SESSION="$(git -C "$wt" rev-parse --absolute-git-dir)/agentq-pi-session.jsonl"
+# Reusing a worktree is not permission to reopen the last model conversation.
+# Give Pi a nonexistent file in a fresh private directory for this invocation.
+git_dir="$(git -C "$wt" rev-parse --absolute-git-dir)"
+session_dir="$(mktemp -d "${git_dir}/agentq-pi-session.XXXXXX")"
+SESSION="${session_dir}/session.jsonl"
+echo "▶ session for this attempt: ${SESSION}"
 echo "▶ running pi workflow (${MODEL})…"
 # pi's stdout is streamed (so the job log stays live) and a bounded copy of its
 # last 64 KiB is kept only so the stop sentinel can be checked as the agent's

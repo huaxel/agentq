@@ -9,6 +9,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -25,6 +26,7 @@ const {
   findFreeScoredModels,
 } = require('../src/roi-tracker/pipeline.js');
 const { dateFilteredValueRun } = require('../src/roi-tracker/pipeline-machine.js');
+const { readDailySources } = require('../src/roi-tracker/export-csv.js');
 
 const ROOT = path.join(__dirname, '..');
 // run() reads the agentq home, never the checkout. Copy the complete
@@ -118,6 +120,66 @@ test('run() emits the canonical output shape', () => {
   assert.ok(out.usage && typeof out.usage.total === 'number');
   const modelUsageTotal = out.models.reduce((sum, m) => sum + (m.usage?.cost || 0), 0);
   assert.ok(Math.abs(modelUsageTotal - out.usage.total) <= 0.01, `model sum ${modelUsageTotal} differs from total ${out.usage.total}`);
+});
+
+test('standalone render writes a snapshot and embeds it in the trend', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-render-home-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.cpSync(path.join(ROOT, 'testdata', 'home'), dir, { recursive: true });
+  execFileSync(process.execPath, [path.join(ROOT, 'src', 'roi-tracker', 'render-html.js')], {
+    env: { ...process.env, AGENTQ_HOME: dir },
+  });
+  const html = fs.readFileSync(path.join(dir, 'data', 'roi-dashboard.html'), 'utf8');
+  const out = JSON.parse(html.match(/^const DATA = (.+);$/m)[1]);
+  const date = out.generatedAt.slice(0, 10);
+  const snapshot = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'snapshots', `${date}.json`), 'utf8'));
+  assert.deepEqual(out.trend, [snapshot]);
+  assert.equal(snapshot.totalSpend, out.usage.total);
+  assert.ok(!fs.existsSync(path.join(dir, 'data', 'roi-output.json')));
+});
+
+test('run uses config overrides for both bundle repricing and alias joins', (t) => {
+  const { loadRequiredRoiConfig } = require('../src/lib/home.js');
+  const config = loadRequiredRoiConfig();
+  const bundlePath = path.join(HOME, 'data', 'usage-imports', 'override-fixture.json');
+  fs.writeFileSync(bundlePath, JSON.stringify({
+    providerUsageRecords: [
+      { model: 'fixture-alias', pathId: 'go', cost: 0, tokens: 1_000_000, inputTokens: 1_000_000 },
+      { model: 'other-alias', pathId: 'go', cost: 1, tokens: 150, inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 },
+    ],
+  }), { flag: 'wx' });
+  t.after(() => fs.unlinkSync(bundlePath));
+  const out = run({
+    ...config,
+    modelPriceAliases: {
+      ...config.modelPriceAliases,
+      'fixture-alias': 'atlas-mini',
+      'fixture.alias': 'atlas-flash', // Same normalized source; first alias wins.
+      'other-alias': 'atlas-mini',
+      'atlas-large': 'atlas-mini', // Direct benchmark match keeps its own usage.
+    },
+    priceOverrides: { ...config.priceOverrides, 'fixture-alias': { input: 3 } },
+  });
+  assert.equal(out.pathModelUsage.find(row => row.model === 'fixture-alias').cost, 3);
+  assert.deepEqual(out.models.find(row => row.model === 'acme/atlas-mini').usage, {
+    cost: 4, tokens: 1_000_150, inputTokens: 1_000_010, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40,
+  });
+  assert.equal(out.models.find(row => row.model === 'acme/atlas-flash').usage.cost, 7.75);
+  assert.equal(out.models.find(row => row.model === 'acme/atlas-large').usage.cost, 18.2);
+  assert.ok(!out.models.some(row => row.model === 'fixture-alias'));
+});
+
+test('a registered model pricing alias does not create another usage row', () => {
+  const { loadRequiredRoiConfig } = require('../src/lib/home.js');
+  const config = loadRequiredRoiConfig();
+  const out = run({
+    ...config,
+    modelPriceAliases: { ...config.modelPriceAliases, 'atlas-large': 'pricing-only-atlas' },
+  });
+  assert.equal(out.models.find(row => row.model === 'acme/atlas-large').usage.cost, 18.2);
+  assert.ok(!out.models.some(row => row.model === 'pricing-only-atlas'));
+  const modelSpendCents = out.models.reduce((total, row) => total + Math.round((row.usage?.cost || 0) * 100), 0);
+  assert.equal(modelSpendCents, Math.round(out.usage.total * 100));
 });
 
 test('isStaleSnapshot is false when a machine collected data on the snapshot date', () => {
@@ -320,6 +382,48 @@ test('readMachineData skips corrupt bundles and reports reconciliation errors', 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('pipeline and CSV agree on the provider token-coverage boundary', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pipeline-coverage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const date = '2026-08-09';
+  const models = ['exact-coverage', 'partial-coverage', 'unpriced-provider', 'unpriced-usage'];
+  const usageRecords = models.map((model, i) => ({ date, model, inputTokens: 100, cost: i === 3 ? 0 : 10 }));
+  const providerUsageRecords = models.map((model, i) => ({
+    date, model, pathId: 'go', tokens: [95, 94, 100, 50][i], cost: i === 2 ? 0 : 5,
+  }));
+  fs.writeFileSync(path.join(dir, 'host.json'), JSON.stringify({
+    usageRecords,
+    usageByModel: Object.fromEntries(usageRecords.map(row => [row.model, row])),
+    providerUsageRecords,
+  }));
+  const { usageByModel } = readMachineData(dir);
+  const csvCosts = new Map(readDailySources([], {}, dir).rows.map(row => [row.model, row.cost]));
+  assert.deepEqual(models.map(model => usageByModel[model].cost), [5, 10, 10, 5]);
+  assert.deepEqual(models.map(model => csvCosts.get(model)), [5, 10, 10, 5]);
+});
+
+test('readMachineData reprices totals without changing dated recorded costs', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pipeline-reprice-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const model = 'accounts/example/routers/example-mini';
+  const date = '2026-08-09';
+  const tokens = 4_000_000;
+  fs.writeFileSync(path.join(dir, 'host.json'), JSON.stringify({
+    usageByModel: { [model]: { model, cost: 0.25, tokens } },
+    providerUsageRecords: [{
+      date, pathId: 'go', model, tokens, cost: 0,
+      inputTokens: 1_000_000, outputTokens: 1_000_000,
+      cacheReadTokens: 1_000_000, cacheWriteTokens: 1_000_000,
+    }],
+  }));
+  // Fixture override: $0.50 input and cache write, $2 output, $0.05 cache read per million.
+  const data = readMachineData(dir);
+  assert.equal(data.usageByModel['example-mini'].cost, 3.05);
+  assert.equal(data.pathModelUsage[`go||${model}`].cost, 3.05);
+  assert.equal(data.valueRun.go, 3.05);
+  assert.deepEqual(data.pathUsageRecords, [{ date, pathId: 'go', model, cost: 0 }]);
 });
 
 test('readMachineData does not double-count tokscale-mode bundles', () => {

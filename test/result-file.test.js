@@ -395,7 +395,47 @@ function scriptEnv(fake, worktree, resultPath, extra = {}) {
   };
 }
 
+function assertPrivateSessionPath(session, gitDir) {
+  const dir = path.dirname(session);
+  assert.equal(path.dirname(dir), gitDir);
+  assert.match(path.basename(dir), /^agentq-pi-session\.[a-zA-Z0-9]{6}$/);
+  assert.equal(fs.statSync(dir).mode & 0o077, 0);
+  assert.equal(path.basename(session), 'session.jsonl');
+  assert.ok(fs.existsSync(session));
+}
+
 for (const [name, script] of [['pi-task.sh', PI_TASK], ['pi-workflow.sh', PI_WORKFLOW]]) {
+  test(`${name} starts a fresh conversation when retrying in the same worktree`, t => {
+    const root = tmpdir();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const repo = makeGitRepo(root);
+    const worktree = addLinkedWorktree(repo);
+    const fake = fakePi(root);
+    const snapshot = taskInputForIssue(42, 'Read the fixture');
+    const run = (attempt, model) => {
+      const slot = createResultPath(root, 42, attempt);
+      const proc = spawnSync('bash', [script, '42', model, '--agentq-pinned-input'], {
+        cwd: repo, input: JSON.stringify(snapshot), encoding: 'utf8', timeout: 60000,
+        env: scriptEnv(fake, worktree, slot, { AGENTQ_INPUT_SHA256: snapshot.sha256 }),
+      });
+      const result = readResultFile(slot);
+      assert.equal(result.ok, true, proc.stderr);
+      return { status: proc.status, ...result.value };
+    };
+    const first = run('first', 'test/first');
+    assert.equal(first.status, 0);
+    const saved = fs.readFileSync(first.session);
+    // The second model exits before writing any session. An inherited path
+    // would silently attribute the previous model's usage to this attempt.
+    fs.writeFileSync(path.join(fake.bin, 'pi'), '#!/bin/sh\ncat >/dev/null\nexit 9\n');
+    const second = run('second', 'test/second');
+    assert.equal(second.status, 9);
+    assert.equal(second.usage, null);
+    assert.notEqual(second.session, first.session);
+    assert.equal(fs.existsSync(second.session), false);
+    assert.deepEqual(fs.readFileSync(first.session), saved);
+  });
+
   test(`${name} writes one valid result file and ignores hostile issue text`, (t) => {
     const root = tmpdir();
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -426,10 +466,9 @@ for (const [name, script] of [['pi-task.sh', PI_TASK], ['pi-workflow.sh', PI_WOR
     // The transcript lives in the worktree's own git dir, so no `git add -A`
     // there can stage it, and it is removed with the worktree.
     const gitDir = worktreeGitDir(worktree);
-    const session = path.join(gitDir, 'agentq-pi-session.jsonl');
+    const session = read.value.session;
     assert.match(gitDir, /\.git[\\/]worktrees[\\/]/, 'a linked worktree keeps its git dir outside the checkout');
-    assert.equal(read.value.session, session);
-    assert.equal(fs.existsSync(session), true, 'the fake pi wrote to the --session path it was given');
+    assertPrivateSessionPath(session, gitDir);
     assert.equal(fake.read().argv[fake.read().argv.indexOf('--session') + 1], session);
     assert.equal(fs.existsSync(path.join(worktree, '.pi-session.jsonl')), false);
     const status = execFileSync('git', ['-C', worktree, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' });
@@ -481,7 +520,7 @@ test('pi-task.sh runs a spec task from its pinned input, with spec framing', (t)
   assert.equal(written.value.worktree, worktree);
   // The transcript stays in the worktree's git dir here too.
   assert.equal(fs.existsSync(path.join(worktree, '.pi-session.jsonl')), false);
-  assert.equal(fs.existsSync(path.join(worktreeGitDir(worktree), 'agentq-pi-session.jsonl')), true);
+  assertPrivateSessionPath(written.value.session, worktreeGitDir(worktree));
 });
 
 test('pi-task.sh refuses a pinned input whose digest does not match', (t) => {
@@ -591,8 +630,7 @@ exec bash ${JSON.stringify(PI_TASK)} "$@"
   const [stored] = source.status();
   assert.equal(fs.realpathSync(stored.worktree_path), fs.realpathSync(source.sink.worktreePath(job.id)));
   assert.equal(stored.branch, `agentq/job-${job.id}`);
-  assert.equal(stored.session_path, path.join(worktreeGitDir(source.sink.worktreePath(job.id)), 'agentq-pi-session.jsonl'));
-  assert.equal(fs.existsSync(stored.session_path), true);
+  assertPrivateSessionPath(stored.session_path, worktreeGitDir(source.sink.worktreePath(job.id)));
   assert.equal(fs.existsSync(path.join(source.sink.worktreePath(job.id), '.pi-session.jsonl')), false);
   assert.deepEqual(JSON.parse(stored.usage_json), {
     inputTokens: 11, outputTokens: 22, cacheReadTokens: 33, totalCost: 0.04,

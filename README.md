@@ -18,6 +18,8 @@ The repository holds only code, the method's defaults and examples. Everything
 personal — subscriptions and fees, path maps, usage, quota, prices, snapshots and
 the queue — lives in a per-user directory outside the checkout (see Setup).
 
+To compare two execution paths on the same tasks, see the [paired evaluation guide](docs/paired-eval.md).
+
 ## Setup
 
 Runtime data comes from `AGENTQ_HOME`, never from the checkout:

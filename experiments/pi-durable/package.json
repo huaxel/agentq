@@ -1,0 +1,21 @@
+{
+  "name": "agentq-durable-recovery-probe",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "pilot": "node pilot.mjs",
+    "native-session": "node native-session.mjs",
+    "compare": "node paired.mjs",
+    "supervisor-loss": "node pilot.mjs supervisor-loss",
+    "launch-gap": "node launch-gap.mjs && node orphan.mjs",
+    "adopt": "node orphan.mjs adopt",
+    "orphan": "node orphan.mjs",
+    "runner-loss": "node runner-loss.mjs",
+    "probe": "node probe.mjs && node submission.mjs && node ownership.mjs && node attachment.mjs && node containment.mjs && node publication.mjs && node pilot.mjs && node pilot.mjs supervisor-loss && node runner-loss.mjs && node launch-gap.mjs && node orphan.mjs && node orphan.mjs adopt"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0"
+  }
+}
