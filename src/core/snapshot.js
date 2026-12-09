@@ -121,6 +121,83 @@ function readJsonIfExists(file, label, { optional = false } = {}) {
 }
 
 /**
+ * The effective ROI config for resolved paths. Throws when it cannot be read:
+ * a missing explicit file is null, a missing home file means the defaults.
+ *
+ * @param {ReturnType<typeof resolvePaths>} paths
+ * @returns {Record<string, any>|null}
+ */
+function loadRoiConfigFrom(paths) {
+  return paths.roiConfigPath ? readJsonIfExists(paths.roiConfigPath, 'ROI config') : loadRoiConfig({ home: paths.home });
+}
+
+/**
+ * The effective ROI config as `{ config, error }`.
+ *
+ * The two consumers disagree about a malformed setup: the catalog must fail
+ * (its prices and subscriptions would silently degrade), while capacity must
+ * keep working without one (`quotaWindows` is optional tuning). Capturing the
+ * outcome instead of throwing lets one read serve both.
+ *
+ * @param {ReturnType<typeof resolvePaths>} paths
+ * @returns {{ config: Record<string, any>|null, error: Error|null }}
+ */
+function readRoiConfig(paths) {
+  try {
+    return { config: loadRoiConfigFrom(paths), error: null };
+  } catch (error) {
+    return { config: null, error: error instanceof Error ? error : new Error(String(error)) };
+  }
+}
+
+/**
+ * The inputs a decision shares, read once per call: one clock, the runnable
+ * universe and the setup that funds it. Builders take these references and only
+ * read them. Nothing is kept between calls, so a file changed on disk is picked
+ * up by the next decision.
+ *
+ * The clock is read here rather than in each builder, so the subscription and
+ * pricing windows a catalog judges and the capacity verdicts a decision ranks
+ * are the same instant even when the caller injects no `now`.
+ *
+ * The runnables load lazily because the builders disagree about what to read
+ * first: a catalog needs them before its scoreboard, while capacity reports a
+ * malformed quota snapshot before a malformed runnables list. The cache is
+ * per-call, so a decision still opens the file once.
+ *
+ * @param {SnapshotOptions} [opts]
+ * @returns {{
+ *   paths: ReturnType<typeof resolvePaths>,
+ *   now: number,
+ *   runnables: () => import('./catalog.js').Runnable[],
+ *   roiConfig: { config: Record<string, any>|null, error: Error|null },
+ * }}
+ */
+function readSnapshotInputs(opts = {}) {
+  const paths = resolvePaths(opts);
+  /** @type {import('./catalog.js').Runnable[]|null} */
+  let loadedRunnables = null;
+  return {
+    paths,
+    now: paths.now ?? Date.now(),
+    roiConfig: readRoiConfig(paths),
+    runnables() {
+      loadedRunnables ??= loadRunnables(paths.runnablesPath);
+      return loadedRunnables;
+    },
+  };
+}
+
+/**
+ * @param {{ roiConfig: { config: Record<string, any>|null, error: Error|null } }} inputs
+ * @returns {Record<string, any>|null}
+ */
+function effectiveRoiConfig(inputs) {
+  if (inputs.roiConfig.error) throw inputs.roiConfig.error;
+  return inputs.roiConfig.config;
+}
+
+/**
  * Observed per-(model, path) token totals, or an empty index.
  *
  * The mix only refines a price, so a missing or unreadable file is not an
@@ -141,39 +218,55 @@ function loadMixIndex(file) {
 }
 
 /**
- * Runnable universe joined with ROI scores. A missing ROI export leaves every
- * entry unscored rather than failing the call.
+ * The catalog for already-read inputs. A missing ROI export leaves every entry
+ * unscored rather than failing the call.
  *
- * @param {SnapshotOptions} [opts]
+ * @param {ReturnType<typeof readSnapshotInputs>} inputs
  * @returns {import('./catalog.js').CatalogEntry[]}
  */
-function getCatalog(opts = {}) {
-  const { home, roiOutputPath, runnablesPath, roiConfigPath, aaSnapshotPath, registryPath, mixPath, now } = resolvePaths(opts);
-  const runnables = loadRunnables(runnablesPath);
-  const roi = readJsonIfExists(roiOutputPath, 'ROI output');
+function catalogFrom(inputs) {
+  const { paths } = inputs;
+  const runnables = inputs.runnables();
+  const roi = readJsonIfExists(paths.roiOutputPath, 'ROI output');
   const roiModels = roi && Array.isArray(roi.models) ? roi.models : [];
+  // Resolved after the ROI export is read, so a malformed export is still the
+  // error a caller sees first when both it and the config are broken.
+  const roiConfig = effectiveRoiConfig(inputs);
   // A missing roi.config leaves every path unconfigured (rejected), never
   // unchecked: subscriptions are what make a runnable routable at all. With no
   // explicit path the effective config is the method defaults merged with the
   // user's setup, so the AA price blend comes from the same place.
-  const roiConfig = roiConfigPath ? readJsonIfExists(roiConfigPath, 'ROI config') : loadRoiConfig({ home });
   const subscriptions = roiConfig && Array.isArray(roiConfig.paths) ? roiConfig.paths : [];
   // The AA price blend is the ROI pipeline's own costBlend, read from the same
   // config the pipeline uses, so an estimated model is priced identically.
   const costBlend = roiConfig && roiConfig.costBlend && typeof roiConfig.costBlend === 'object'
     ? roiConfig.costBlend : null;
-  const { aaSnapshot, calibration, registryRows } = loadAaEstimates({ roiModels, aaSnapshotPath, registryPath });
+  const { aaSnapshot, calibration, registryRows } = loadAaEstimates({
+    roiModels,
+    aaSnapshotPath: paths.aaSnapshotPath,
+    registryPath: paths.registryPath,
+  });
   return buildCatalog({
     runnables,
     roiModels,
     subscriptions,
-    now: now ?? Date.now(),
+    now: inputs.now,
     aaSnapshot,
     calibration,
     registryRows,
     costBlend,
-    mixIndex: loadMixIndex(mixPath),
+    mixIndex: loadMixIndex(paths.mixPath),
   });
+}
+
+/**
+ * Runnable universe joined with ROI scores.
+ *
+ * @param {SnapshotOptions} [opts]
+ * @returns {import('./catalog.js').CatalogEntry[]}
+ */
+function getCatalog(opts = {}) {
+  return catalogFrom(readSnapshotInputs(opts));
 }
 
 /**
@@ -209,20 +302,12 @@ function loadAaEstimates({ roiModels, aaSnapshotPath, registryPath }) {
  * entry (same quota path, no `quotaWindows`) from resetting an explicit `"any"`
  * declared by the entry that funds the same quota path.
  *
- * @param {string|null} roiConfigPath
- * @param {string} home
+ * @param {Record<string, any>|null} roiConfig effective config, or null when it could not be read
  * @returns {Map<string, 'all'|'any'>}
  */
-function quotaWindowCombine(roiConfigPath, home) {
+function quotaWindowCombine(roiConfig) {
   /** @type {Map<string, 'all'|'any'>} */
   const combine = new Map();
-  let roiConfig;
-  try {
-    roiConfig = roiConfigPath ? readJsonIfExists(roiConfigPath, 'ROI config') : loadRoiConfig({ home });
-  } catch {
-    // Capacity must still be readable without a setup: `all` is the safe default.
-    return combine;
-  }
   const paths = roiConfig && Array.isArray(roiConfig.paths) ? roiConfig.paths : [];
   for (const pathEntry of paths) {
     if (!pathEntry || typeof pathEntry.id !== 'string') continue;
@@ -235,6 +320,33 @@ function quotaWindowCombine(roiConfigPath, home) {
 }
 
 /**
+ * Capacity for already-read inputs: the quota snapshot, the window-combine
+ * modes, then an explicit unknown entry for every runnable path the snapshot
+ * does not mention.
+ *
+ * @param {ReturnType<typeof readSnapshotInputs>} inputs
+ * @param {{ threshold?: number }} [opts]
+ * @returns {Map<string, import('./capacity.js').CapacityEntry>}
+ */
+function capacityFrom(inputs, opts = {}) {
+  const { paths } = inputs;
+  const quota = readJsonIfExists(paths.quotaPath, 'quota snapshot');
+  const capacity = readCapacity(quota, {
+    now: inputs.now,
+    threshold: opts.threshold,
+    // A config that could not be read leaves every path on the `all` default,
+    // the same safe answer as no config at all.
+    windowCombine: quotaWindowCombine(inputs.roiConfig.config),
+  });
+  // Read after the quota snapshot, so a standalone query reports a malformed
+  // quota before a malformed runnables list.
+  for (const runnable of inputs.runnables()) {
+    if (!capacity.has(runnable.path)) capacity.set(runnable.path, capacityFor(capacity, runnable.path));
+  }
+  return capacity;
+}
+
+/**
  * Capacity keyed by path, including an explicit unknown entry for every
  * runnable path the snapshot does not mention.
  *
@@ -242,17 +354,7 @@ function quotaWindowCombine(roiConfigPath, home) {
  * @returns {Map<string, import('./capacity.js').CapacityEntry>}
  */
 function loadCapacity(opts = {}) {
-  const { home, quotaPath, runnablesPath, roiConfigPath, now } = resolvePaths(opts);
-  const quota = readJsonIfExists(quotaPath, 'quota snapshot');
-  const capacity = readCapacity(quota, {
-    now,
-    threshold: opts.threshold,
-    windowCombine: quotaWindowCombine(roiConfigPath, home),
-  });
-  for (const runnable of loadRunnables(runnablesPath)) {
-    if (!capacity.has(runnable.path)) capacity.set(runnable.path, capacityFor(capacity, runnable.path));
-  }
-  return capacity;
+  return capacityFrom(readSnapshotInputs(opts), opts);
 }
 
 /**
@@ -267,16 +369,17 @@ function getCapacity(opts = {}) {
 }
 
 /**
- * Rank the catalog against current capacity. Builds both inputs itself, so an
- * interface only supplies routing policy.
+ * Rank the catalog against current capacity. Reads the shared inputs once, so
+ * one decision sees one copy of the runnables, one clock and one setup.
  *
  * @param {SnapshotOptions & RecommendArgs} [args]
  * @returns {{ options: ReturnType<typeof import('./shortlist.js').shortlist>, default: import('./routing.js').RankedChoice|null, choices: import('./routing.js').RankedChoice[], rejected: import('./routing.js').RankedChoice[], policy: { floor: number, order: string[] } }}
  */
 function recommend(args = {}) {
+  const inputs = readSnapshotInputs(args);
   return rankAndRecommend({
-    catalog: getCatalog(args),
-    capacity: loadCapacity(args),
+    catalog: catalogFrom(inputs),
+    capacity: capacityFrom(inputs, args),
     tier: args.tier,
     minIntelligence: args.minIntelligence,
     allowUnknownCapacity: args.allowUnknownCapacity,
@@ -284,7 +387,9 @@ function recommend(args = {}) {
     excludeDataSharing: args.excludeDataSharing,
     pathHealth: args.pathHealth,
     trackRecords: args.trackRecords,
-    trackRecordPolicy: args.trackRecordPolicy ?? trackRecordPolicy(loadRoiConfigFor(args)),
+    // The policy comes from the config already read; the catalog above has
+    // already surfaced a config that could not be read.
+    trackRecordPolicy: args.trackRecordPolicy ?? trackRecordPolicy(inputs.roiConfig.config),
   });
 }
 
@@ -297,8 +402,7 @@ function recommend(args = {}) {
  * @returns {Record<string, any>|null}
  */
 function loadRoiConfigFor(opts = {}) {
-  const { home, roiConfigPath } = resolvePaths(opts);
-  return roiConfigPath ? readJsonIfExists(roiConfigPath, 'ROI config') : loadRoiConfig({ home });
+  return loadRoiConfigFrom(resolvePaths(opts));
 }
 
 /**

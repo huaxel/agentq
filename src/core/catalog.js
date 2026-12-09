@@ -193,6 +193,11 @@ function buildCatalog({
     if (!pinnedSlugs.has(pinKey)) pinnedSlugs.set(pinKey, row.aaSlug.trim());
   }
   const usableCalibration = calibration && !calibration.disabled ? calibration : null;
+  // Path price tables are keyed by the config entry object that declares them,
+  // so one table serves every runnable on that path within this build. The
+  // cache dies with the call: a later build reads its own config.
+  /** @type {Map<Record<string, any>, Map<string, Record<string, any>>>} */
+  const priceTables = new Map();
 
   return runnables.map((runnable) => {
     const subscription = Array.isArray(subscriptions) ? subscriptionStatus(subscriptions, runnable.path, now) : null;
@@ -222,6 +227,7 @@ function buildCatalog({
       modelKey: key,
       now,
       mix: tokenMix,
+      priceTables,
     });
     // Precedence: the subscription's own price list, then the registry/ROI
     // price, then an AA list price for a model the registry does not have. A

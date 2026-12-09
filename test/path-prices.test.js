@@ -512,3 +512,82 @@ test('a price key outside the path coverage is only a warning, and "*" covers al
   };
   assert.deepEqual(priceWarnings(alias), []);
 });
+
+// --- caller-owned price table cache -----------------------------------------
+
+/** `atlas-flash` (in PEAK) and `atlas-mini` on the same path. */
+const TWO_PRICES = {
+  'atlas-flash': { ...PEAK, monthlyLimit: 100 },
+  'atlas-mini': { input: 1, output: 2, cacheRead: 0.05, monthlyLimit: 50 },
+};
+
+test('a caller-owned table cache returns exactly the uncached result', () => {
+  const subs = subscriptions({ prices: TWO_PRICES });
+  const cache = new Map();
+  // Repeated and missing keys, through one cache, each compared to its own
+  // uncached computation: sharing a table may not change a single field.
+  for (const key of ['atlas-flash', 'atlas-mini', 'atlas-flash', 'not-priced']) {
+    const cached = pathPrice({
+      subscriptions: subs, quotaPath: 'go', modelKey: key, now: NOW, mix: observed(MIX), priceTables: cache,
+    });
+    const plain = pathPrice({
+      subscriptions: subs, quotaPath: 'go', modelKey: key, now: NOW, mix: observed(MIX),
+    });
+    assert.deepEqual(cached, plain, key);
+  }
+  assert.equal(cache.size, 1, 'one entry object, one table');
+});
+
+test('the cache keeps funding-entry precedence instead of lending one entry another price', () => {
+  const dear = {
+    id: 'go',
+    type: 'Wallet',
+    fee: 10,
+    startDate: '20260101',
+    models: ['atlas-flash'],
+    prices: { 'atlas-flash': { input: 1, output: 1, cacheRead: 1, monthlyLimit: 100 } },
+  };
+  const cheap = {
+    id: 'gosingle',
+    sourcePath: 'go',
+    type: 'Wallet',
+    fee: 10,
+    startDate: '20260101',
+    models: ['atlas-flash'],
+    prices: { 'atlas-flash': { ...PEAK, monthlyLimit: 100 } },
+  };
+  const cache = new Map();
+  const priced = (subs) => pathPrice({
+    subscriptions: subs, quotaPath: 'go', modelKey: 'atlas-flash', now: NOW, mix: observed(MIX), priceTables: cache,
+  });
+
+  // Config order decides, and each entry keeps its own table: the same cache
+  // serves both entries without either answering for the other.
+  const dearFirst = priced([dear, cheap]);
+  const cheapFirst = priced([cheap, dear]);
+  assert.deepEqual(dearFirst.prices, priceSet(dear.prices['atlas-flash'], { offPeak: false }));
+  assert.deepEqual(cheapFirst.prices, priceSet(cheap.prices['atlas-flash'], { offPeak: false }));
+  assert.ok(dearFirst.costPerMTok > cheapFirst.costPerMTok);
+  assert.deepEqual(dearFirst, priced([dear, cheap]), 'a warm cache repeats the same answer');
+  assert.equal(cache.size, 2, 'two entry objects, two tables');
+});
+
+test('a rebuilt config is priced from its own entries, never a stale table', () => {
+  // What a fresh config read produces: structurally equal entries, new objects.
+  const build = () => subscriptions({ prices: TWO_PRICES });
+  const first = new Map();
+  const second = new Map();
+  const priced = (cache, subs) => pathPrice({
+    subscriptions: subs, quotaPath: 'go', modelKey: 'atlas-flash', now: NOW, mix: observed(MIX), priceTables: cache,
+  });
+
+  const one = priced(first, build());
+  const two = priced(second, build());
+  assert.deepEqual(one, two);
+
+  // Even through one cache, a second config's entries are new objects: they get
+  // their own tables instead of inheriting the previous read's.
+  const rebuilt = priced(first, build());
+  assert.deepEqual(rebuilt, one);
+  assert.equal(first.size, 2, 'a new entry object is a new table');
+});

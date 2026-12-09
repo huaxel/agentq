@@ -101,6 +101,28 @@ function priceTable(pathEntry) {
 }
 
 /**
+ * `priceTable` for one entry, reusing a caller's cache when it has one.
+ *
+ * The only invariant a cache may rely on is the entry object itself: the table
+ * is a pure function of `pathEntry.prices`, so the same object always yields the
+ * same table and a different object never reuses another's. A cache must
+ * therefore not outlive the config it was filled from — `buildCatalog` creates
+ * one per call and drops it, so a changed config is never served stale.
+ *
+ * @param {Map<Record<string, any>, Map<string, Record<string, any>>>|null|undefined} tables
+ * @param {Record<string, any>|null|undefined} pathEntry
+ * @returns {Map<string, Record<string, any>>}
+ */
+function priceTableFor(tables, pathEntry) {
+  if (!tables) return priceTable(pathEntry);
+  const cached = tables.get(pathEntry);
+  if (cached) return cached;
+  const table = priceTable(pathEntry);
+  tables.set(pathEntry, table);
+  return table;
+}
+
+/**
  * The config entry that declares a price for `key` on a quota path, and the
  * entry itself. Funding entries are searched in config order, so an alias plan
  * listed first wins — the same precedence the funding rule gives everywhere.
@@ -108,12 +130,13 @@ function priceTable(pathEntry) {
  * @param {Array<Record<string, any>>|null|undefined} subscriptions roi.config.json `paths`
  * @param {string} quotaPath
  * @param {string} key normalized model key
+ * @param {Map<Record<string, any>, Map<string, Record<string, any>>>|null} [tables] entry-keyed table cache
  * @returns {{ pathEntry: Record<string, any>, price: Record<string, any> }|null}
  */
-function priceSource(subscriptions, quotaPath, key) {
+function priceSource(subscriptions, quotaPath, key, tables = null) {
   if (!key) return null;
   for (const pathEntry of fundingEntries(subscriptions, quotaPath)) {
-    const price = priceTable(pathEntry).get(key);
+    const price = priceTableFor(tables, pathEntry).get(key);
     if (price) return { pathEntry, price };
   }
   return null;
@@ -350,11 +373,15 @@ function priceReason({
  *   modelKey: string,
  *   now: number,
  *   mix?: { mix: TokenMix|null, mixSource: string, mixTokens: number|null }|null,
+ *   priceTables?: Map<Record<string, any>, Map<string, Record<string, any>>>|null,
  * }} input
+ *   `priceTables` is optional: a caller pricing many models off one config may
+ *   pass a cache it owns for a single run (src/core/catalog.js does). Without
+ *   it every lookup builds its own table.
  * @returns {PathPrice|null} null when the path declares no price for the model
  */
-function pathPrice({ subscriptions = null, quotaPath, modelKey: key, now, mix = null }) {
-  const source = priceSource(subscriptions, quotaPath, key);
+function pathPrice({ subscriptions = null, quotaPath, modelKey: key, now, mix = null, priceTables = null }) {
+  const source = priceSource(subscriptions, quotaPath, key, priceTables);
   if (!source) return null;
   const { pathEntry, price } = source;
   const fee = pathFee(subscriptions, quotaPath, now);

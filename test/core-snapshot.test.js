@@ -17,6 +17,8 @@ const {
   recommend,
   resolvePaths,
 } = require('../src/core/snapshot.js');
+const { buildCatalog } = require('../src/core/catalog.js');
+const { recommend: rankRecommend } = require('../src/core/routing.js');
 
 const NOW = Date.parse('2026-11-08T12:00:00Z');
 const FRESH = new Date(NOW - 60_000).toISOString();
@@ -522,4 +524,240 @@ test('getPathGaps reports both lists from the home', () => {
 test('getPathGaps without a config reports nothing instead of throwing', () => {
   const root = fixtureRoot({ roi: ROI, roiConfig: null });
   assert.deepEqual(getPathGaps({ home: root, now: NOW }).paths, []);
+});
+
+/* ───── one coherent read per decision (plan 021) ───── */
+
+/** The tracked method defaults, read by `loadRoiConfig` on every home lookup. */
+const ROI_DEFAULTS = path.join(__dirname, '..', 'config', 'defaults', 'roi.json');
+
+/**
+ * Count `fs.readFileSync` calls per file while `fn` runs. The modules under
+ * test read through the shared `node:fs` namespace object, so this counts the
+ * real opens instead of trusting the call graph.
+ *
+ * @param {() => T} fn
+ * @returns {{ value: T, counts: Map<string, number> }}
+ * @template T
+ */
+function withReadCounts(fn) {
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  const original = fs.readFileSync;
+  fs.readFileSync = function counted(file, ...rest) {
+    const key = String(file);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return original.call(this, file, ...rest);
+  };
+  try {
+    return { value: fn(), counts };
+  } finally {
+    fs.readFileSync = original;
+  }
+}
+
+/**
+ * A priced home plus every other optional input, so one decision touches each
+ * file. `{ models: [] }` keeps estimates off: they have their own tests.
+ */
+function decisionRoot() {
+  const root = pricedRoot();
+  fs.writeFileSync(path.join(root, 'data', 'aa-snapshot.json'), JSON.stringify({ models: [] }));
+  fs.writeFileSync(path.join(root, 'data', 'benchmark-inputs.json'), JSON.stringify({ models: [] }));
+  return root;
+}
+
+/** @param {Map<string, number>} counts */
+function readsOf(counts, file) {
+  return counts.get(file) ?? 0;
+}
+
+test('recommend reads each input once and returns the same decision as separate reads', () => {
+  const root = decisionRoot();
+  const { value: decision, counts } = withReadCounts(() => recommend({ home: root, now: NOW, tier: 'big' }));
+
+  // The runnables and the effective setup are shared by both builders, so each
+  // is opened once per decision rather than once per builder.
+  assert.equal(readsOf(counts, path.join(root, 'config', 'runnables.json')), 1);
+  assert.equal(readsOf(counts, path.join(root, 'config', 'roi.config.json')), 1);
+  assert.equal(readsOf(counts, ROI_DEFAULTS), 1, 'the method defaults are not re-read for the policy');
+  assert.equal(readsOf(counts, path.join(root, 'data', 'roi-output.json')), 1);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'quota.json')), 1);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'ccagg-by-model-path.csv')), 1);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'aa-snapshot.json')), 1);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'benchmark-inputs.json')), 1);
+  assert.deepEqual([...counts].filter(([, n]) => n > 1), [], 'no input is read twice');
+
+  // The decision itself is unchanged: the same catalog and capacity routed by
+  // the same policy produce it, composed here from the public builders.
+  const expected = rankRecommend({
+    catalog: getCatalog({ home: root, now: NOW }),
+    capacity: new Map(getCapacity({ home: root, now: NOW }).map((entry) => [entry.path, entry])),
+    tier: 'big',
+  });
+  assert.deepEqual(decision, expected);
+
+  assert.equal(decision.default.id, 'a-model');
+  assert.equal(decision.default.costSource, 'path-price');
+  assert.match(decision.default.reasons.join(' '), /^intelligence 50/);
+  assert.deepEqual(decision.rejected.map((item) => item.id), ['b-model', 'c-model']);
+});
+
+test('capacity reads its own inputs only, once each', () => {
+  const root = decisionRoot();
+  const { value: capacity, counts } = withReadCounts(() => getCapacity({ home: root, now: NOW }));
+
+  assert.deepEqual(capacity.map((entry) => entry.path).sort(), ['codex', 'cursor', 'local']);
+  assert.equal(readsOf(counts, path.join(root, 'config', 'runnables.json')), 1);
+  assert.equal(readsOf(counts, path.join(root, 'config', 'roi.config.json')), 1);
+  assert.equal(readsOf(counts, ROI_DEFAULTS), 1);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'quota.json')), 1);
+  // Capacity never needs the scoreboard, the price mix or the AA snapshot, and
+  // reading them would give them the power to break a capacity query.
+  assert.equal(readsOf(counts, path.join(root, 'data', 'roi-output.json')), 0);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'ccagg-by-model-path.csv')), 0);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'aa-snapshot.json')), 0);
+});
+
+test('the catalog never reads the quota snapshot', () => {
+  const root = decisionRoot();
+  const { value: catalog, counts } = withReadCounts(() => getCatalog({ home: root, now: NOW }));
+  assert.equal(catalog.length, 3);
+  assert.equal(readsOf(counts, path.join(root, 'data', 'quota.json')), 0);
+});
+
+test('a file rewritten between calls changes the next decision', () => {
+  const root = decisionRoot();
+  const first = recommend({ home: root, now: NOW, tier: 'big' });
+  assert.equal(first.default.costBasis.allowanceScale, 0.2, 'fee 20 / limit 100');
+
+  // Same paths, new contents: the fee doubles and one runnable disappears.
+  const configFile = path.join(root, 'config', 'roi.config.json');
+  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  config.paths.find((entry) => entry.id === 'codex').fee = 40;
+  fs.writeFileSync(configFile, JSON.stringify(config));
+
+  const runnablesFile = path.join(root, 'config', 'runnables.json');
+  const runnables = JSON.parse(fs.readFileSync(runnablesFile, 'utf8'));
+  runnables.runnables = runnables.runnables.filter((entry) => entry.id !== 'b-model');
+  fs.writeFileSync(runnablesFile, JSON.stringify(runnables));
+
+  const second = recommend({ home: root, now: NOW, tier: 'big' });
+  assert.equal(second.default.id, 'a-model');
+  assert.equal(second.default.costBasis.allowanceScale, 0.4, 'the new fee is used, not the cached one');
+  assert.ok(Math.abs(second.default.costPerMTok - first.default.costPerMTok * 2) < 1e-12);
+  assert.deepEqual(second.rejected.map((item) => item.id), ['c-model']);
+});
+
+test('a malformed setup still fails the catalog and still spares capacity', () => {
+  const root = decisionRoot();
+  fs.writeFileSync(path.join(root, 'config', 'roi.config.json'), '{ not json');
+
+  assert.throws(() => getCatalog({ home: root, now: NOW }), /invalid JSON in .*roi\.config\.json/);
+  assert.throws(() => recommend({ home: root, now: NOW }), /invalid JSON in .*roi\.config\.json/);
+  // The one reader splits the outcome, so capacity keeps the safe default.
+  const capacity = getCapacity({ home: root, now: NOW });
+  assert.deepEqual(capacity.map((entry) => entry.path).sort(), ['codex', 'cursor', 'local']);
+  assert.equal(capacity.find((entry) => entry.path === 'codex').state, 'available');
+});
+
+test('an unusable runnables list fails both builders', () => {
+  const root = decisionRoot();
+  fs.writeFileSync(path.join(root, 'config', 'runnables.json'), JSON.stringify({ schemaVersion: 99, runnables: [] }));
+  assert.throws(() => getCatalog({ home: root, now: NOW }), /unsupported schemaVersion 99/);
+  assert.throws(() => getCapacity({ home: root, now: NOW }), /unsupported schemaVersion 99/);
+});
+
+test('a malformed quota snapshot fails a decision but not the catalog', () => {
+  const root = decisionRoot();
+  fs.writeFileSync(path.join(root, 'data', 'quota.json'), '{ not json');
+  assert.equal(getCatalog({ home: root, now: NOW }).length, 3, 'the catalog does not need quota');
+  assert.throws(() => recommend({ home: root, now: NOW }), /cannot read quota snapshot/);
+});
+
+test('an explicit config path is read once and replaces the home setup', () => {
+  const root = decisionRoot();
+  fs.writeFileSync(path.join(root, 'config', 'roi.config.json'), '{ not json');
+  const explicit = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-config-')), 'roi.config.json');
+  fs.writeFileSync(explicit, JSON.stringify(PRICED_CONFIG));
+
+  const { value: decision, counts } = withReadCounts(() => recommend({ home: root, now: NOW, tier: 'big', roiConfigPath: explicit }));
+  assert.equal(readsOf(counts, explicit), 1);
+  assert.equal(readsOf(counts, path.join(root, 'config', 'roi.config.json')), 0, 'the broken home setup is never opened');
+  assert.equal(readsOf(counts, ROI_DEFAULTS), 0, 'an explicit file is not merged, so the defaults are not read');
+  assert.equal(decision.default.id, 'a-model');
+  assert.equal(decision.default.costSource, 'path-price');
+});
+
+test('missing optional inputs are never an error, whatever path supplies them', () => {
+  const root = fixtureRoot({ roi: ROI, quota: QUOTA });
+  // Explicit paths that do not exist: AA, registry and mix are enrichment only.
+  const decision = recommend({
+    home: root,
+    now: NOW,
+    tier: 'small',
+    aaSnapshotPath: path.join(root, 'data', 'absent-aa.json'),
+    registryPath: path.join(root, 'data', 'absent-registry.json'),
+    mixPath: path.join(root, 'data', 'absent-mix.csv'),
+  });
+  assert.equal(decision.default.id, 'a-model');
+  assert.equal(decision.default.costSource, 'roi');
+  assert.equal(decision.default.intelligenceSource, 'roi');
+});
+
+test('each catalog build reads its price tables fresh', () => {
+  const entry = {
+    id: 'codex',
+    type: 'Wallet',
+    fee: 20,
+    startDate: '20260101',
+    models: ['model-a'],
+    prices: { 'model-a': { input: 0.15, output: 0.6, cacheRead: 0.003, monthlyLimit: 100 } },
+  };
+  const subscriptions = [entry];
+  const runnables = [{ id: 'a-model', path: 'codex', modelKey: 'model-a', harness: 'pi' }];
+  // The method defaults' blend, so a price list alone yields a cost.
+  const costBlend = { cache: 0.9174, input: 0.0781, output: 0.044 };
+  const build = () => buildCatalog({ runnables, subscriptions, now: NOW, costBlend })[0];
+
+  const first = build();
+  // In place, same object identity: a table cached across builds would go stale.
+  entry.prices['model-a'].input = 60;
+  const second = build();
+
+  assert.notEqual(second.costPerMTok, first.costPerMTok);
+  assert.ok(second.costPerMTok > first.costPerMTok);
+  assert.equal(second.costBasis.mixSource, 'default');
+});
+
+test('a standalone capacity query reports a malformed quota before a malformed runnables list', () => {
+  const root = decisionRoot();
+  fs.writeFileSync(path.join(root, 'data', 'quota.json'), '{ not json');
+  fs.writeFileSync(path.join(root, 'config', 'runnables.json'), JSON.stringify({ schemaVersion: 99, runnables: [] }));
+
+  assert.throws(() => getCapacity({ home: root, now: NOW }), /cannot read quota snapshot/);
+  // A decision reads the runnables first, as it always has: without them there
+  // is no catalog to rank against any capacity.
+  assert.throws(() => recommend({ home: root, now: NOW }), /unsupported schemaVersion 99/);
+});
+
+test('recommend judges its catalog and its capacity on one clock', () => {
+  const root = decisionRoot();
+  const shift = 90 * 24 * 60 * 60 * 1000;
+  const injected = recommend({ home: root, tier: 'big', now: NOW });
+  const shifted = recommend({ home: root, tier: 'big', now: NOW + shift });
+  // The fixture has to tell the two clocks apart, or the check below proves
+  // nothing: 90 days later the quota snapshot is stale and its window reset.
+  assert.notDeepStrictEqual(shifted, injected, 'the fixture tells the two clocks apart');
+
+  const realNow = Date.now;
+  let clockReads = 0;
+  // Every wall-clock read after the first jumps 90 days, so a builder that
+  // reads its own clock ranks a quota snapshot the catalog was not judged on.
+  Date.now = () => NOW + (clockReads++ === 0 ? 0 : shift);
+  try {
+    assert.deepEqual(recommend({ home: root, tier: 'big' }), injected);
+  } finally {
+    Date.now = realNow;
+  }
 });
