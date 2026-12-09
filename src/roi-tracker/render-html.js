@@ -452,6 +452,12 @@ function drawTrend(){
   });
   svg.innerHTML=s;
 }
+// Benchmark editor schema: the form field names serve.js maps to registry
+// keys (fieldMap there), in the order the editor sends them.
+const BENCH_FIELDS=['INT','COD','AGE','GPQA','HLE','IFBench','AA-LCR','GDPval-AA','SciCode','Terminal','AA-Omni','speed'];
+const BENCH_REGISTRY_KEY={'INT':'intRef','COD':'aaCoding','AGE':'aaAgentic','GPQA':'gpqa','HLE':'hle',
+  'IFBench':'ifBench','AA-LCR':'aaLcr','GDPval-AA':'gdpval','SciCode':'sciCode','Terminal':'terminalBench',
+  'AA-Omni':'aaOmni','speed':'speed'};
 function benchRows(){
   const tb=document.querySelector('#benchmarks tbody'); tb.innerHTML='';
   // By default show models missing benchmark scores. With ?all=1 toggle,
@@ -466,30 +472,75 @@ function benchRows(){
   // Update toggle link text
   const toggle=document.getElementById('benchToggle');
   if(toggle) toggle.textContent=showAll?'show only missing':'show all models';
-  if(!show.length){tb.innerHTML='<tr><td colspan="16" class="mut">All models have scores</td></tr>';return;}
-  // Fetch existing benchmark scores to pre-fill form inputs
+  if(!show.length){
+    const tr=document.createElement('tr');
+    const td=document.createElement('td');
+    td.colSpan=16; td.className='mut'; td.textContent='All models have scores';
+    tr.appendChild(td); tb.appendChild(tr);
+    return;
+  }
+  // Pre-fill from the registry. Rows are built with the DOM instead of
+  // concatenated HTML: a model name or a stored score is data, so it goes
+  // through textContent/.value and can never be parsed as markup. The save
+  // handler is attached per row, here, because the rows only exist once
+  // /benchmark-models answers — binding '.bch-save' before that point finds
+  // nothing (and the inputs are created in this same loop, not queried by a
+  // server-built id).
   let existingScores=[];
   (async()=>{
     try{const r=await fetch('/benchmark-models');existingScores=await r.json();}catch{}
-    for(const m of show){
+    for(const [idx,m] of show.entries()){
       const u=m.usage;
       const tok=n=>n==null||n===0?'—':(n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'K':String(n));
-      const rowId='bch-'+escapeHtml(m.model).replace(/[^w-]/g,'_');
-      // Map benchmark field names to form field names
-      const b2f={'intRef':'INT','aaCoding':'COD','aaAgentic':'AGE','gpqa':'GPQA','hle':'HLE',
-        'aaLcr':'AA-LCR','gdpval':'GDPval-AA','sciCode':'SciCode','terminalBench':'Terminal',
-        'aaOmni':'AA-Omni','speed':'speed'};
+      const rowId='bch-'+idx;
       const ex=existingScores.find(x=>x.model===m.model)||{};
-      const val=(f)=>ex[f]!=null&&ex[f]!==''?String(ex[f]):'';
-      const inp=(name,bf)=>'<input id="'+rowId+'_'+name+'" class="bch-inp" type="text" value="'+val(bf||b2f[name]||name)+'" placeholder="—">';
-      tb.insertAdjacentHTML('beforeend',
-        '<tr id="'+rowId+'"><td>'+escapeHtml(m.model)+'</td>'+
-        '<td>$'+(u?u.cost.toFixed(2):'0.00')+'</td><td>'+(u?tok(u.tokens):'—')+'</td>'+
-        '<td>'+inp('INT','intRef')+'</td><td>'+inp('COD','aaCoding')+'</td><td>'+inp('AGE','aaAgentic')+'</td>'+
-        '<td>'+inp('GPQA')+'</td><td>'+inp('HLE')+'</td><td>'+inp('IFBench','ifBench')+'</td>'+
-        '<td>'+inp('AA-LCR','aaLcr')+'</td><td>'+inp('GDPval-AA','gdpval')+'</td><td>'+inp('SciCode')+'</td>'+
-        '<td>'+inp('Terminal','terminalBench')+'</td><td>'+inp('AA-Omni','aaOmni')+'</td><td>'+inp('speed')+'</td>'+
-        '<td><button class="bch-save" data-model="'+escapeHtml(m.model)+'">Save</button></td></tr>');
+      const tr=document.createElement('tr'); tr.id=rowId;
+      const cell=text=>{
+        const td=document.createElement('td');
+        if(text!=null) td.textContent=text;
+        tr.appendChild(td);
+        return td;
+      };
+      cell(m.model);
+      cell('$'+(u?u.cost.toFixed(2):'0.00'));
+      cell(u?tok(u.tokens):'—');
+      const inputs={};
+      for(const f of BENCH_FIELDS){
+        const td=cell(null);
+        const input=document.createElement('input');
+        input.id=rowId+'_'+f; input.className='bch-inp'; input.type='text'; input.placeholder='—';
+        const stored=ex[BENCH_REGISTRY_KEY[f]];
+        input.value=stored!=null&&stored!==''?String(stored):'';
+        td.appendChild(input);
+        inputs[f]=input;
+      }
+      const save=document.createElement('button');
+      save.className='bch-save'; save.textContent='Save';
+      save.onclick=async()=>{
+        const entry={model:m.model};
+        for(const f of BENCH_FIELDS){
+          const v=inputs[f].value.trim();
+          if(v!=='') entry[f]=Number(v);
+        }
+        setStatus('Saving '+m.model+'...');
+        save.disabled=true;
+        try{
+          const r=await postBenchmark(entry);
+          const j=await r.json();
+          if(j.ok){
+            setSavedStatus(m.model);
+            setTimeout(()=>location.reload(),1500);
+          }else{
+            setStatus('Error: '+j.error);
+            save.disabled=false;
+          }
+        }catch(e){
+          setStatus('Error: '+e.message+' (server running? try node src/roi-tracker/serve.js)');
+          save.disabled=false;
+        }
+      };
+      cell(null).appendChild(save);
+      tb.appendChild(tr);
     }
   })();
   // Save handler. The server only accepts benchmark mutations from
@@ -505,36 +556,17 @@ function benchRows(){
     }
     return r;
   };
-  document.querySelectorAll('.bch-save').forEach(btn=>{
-    btn.onclick=async function(){
-      const tr=this.closest('tr');
-      const rowId=tr.id;
-      const model=this.dataset.model;
-      const fields=['INT','COD','AGE','GPQA','HLE','IFBench','AA-LCR','GDPval-AA','SciCode','Terminal','AA-Omni','speed'];
-      const entry={model};
-      for(const f of fields){
-        const el=document.getElementById(rowId+'_'+f);
-        const v=el?el.value.trim():'';
-        if(v!=='') entry[f]=Number(v);
-      }
-      document.getElementById('benchStatus').textContent='Saving '+model+'...';
-      this.disabled=true;
-      try{
-        const r=await postBenchmark(entry);
-        const j=await r.json();
-        if(j.ok){
-          document.getElementById('benchStatus').innerHTML='<b class="spend">\u2713</b> '+model+' saved — reloading...';
-          setTimeout(()=>location.reload(),1500);
-        }else{
-          document.getElementById('benchStatus').textContent='Error: '+j.error;
-          this.disabled=false;
-        }
-      }catch(e){
-        document.getElementById('benchStatus').textContent='Error: '+e.message+' (server running? try node src/roi-tracker/serve.js)';
-        this.disabled=false;
-      }
-    };
-  });
+  // Status line: text only. The saved state keeps its green bold check mark
+  // by appending an element, so the model name never reaches an HTML sink.
+  const statusEl=()=>document.getElementById('benchStatus');
+  const setStatus=text=>{statusEl().textContent=text;};
+  const setSavedStatus=model=>{
+    const el=statusEl(); el.textContent='';
+    const mark=document.createElement('b');
+    mark.className='spend'; mark.textContent='\u2713';
+    el.appendChild(mark);
+    el.appendChild(document.createTextNode(' '+model+' saved — reloading...'));
+  };
 }
 benchRows(); drawAlerts(); rollupRows(); pathRows(); modelRows(); drawTrend(); drawScatter();
 </script>

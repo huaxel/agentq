@@ -11,12 +11,24 @@
  * On startup and every REFRESH_MINUTES it: best-effort `git pull`, refresh
  * pricing, run the pipeline, render. POST /refresh forces a rebuild.
  *
- * Env: PORT (default 8088), HOST (default 0.0.0.0), REFRESH_MINUTES (default
+ * Env: PORT (default 8088), HOST (default 127.0.0.1), REFRESH_MINUTES (default
  *      30), GIT_PULL (1 to try), REFRESH_TOKEN (required for non-localhost
  *      /refresh — POST with an `X-Refresh-Token` header, never a URL query
  *      string, which would land in browser history / proxy logs / Referer
  *      headers). Non-localhost hosts require REFRESH_TOKEN by default; if
  *      none is set, /refresh is disabled (403) rather than accepting nothing.
+ *      The bind default is loopback: publishing the dashboard on every
+ *      interface must be an explicit choice. The container sets HOST=0.0.0.0
+ *      itself (Dockerfile, docker-compose.yml) and Compose publishes it on
+ *      host loopback only.
+ *
+ * Every response carries X-Content-Type-Options, Referrer-Policy and
+ * X-Frame-Options. A restrictive Content-Security-Policy is intentionally
+ * deferred, not ruled out: the dashboard is one file with an inline script and
+ * inline handlers, so a policy worth sending needs hashes (or a nonce) for the
+ * script and delegated listeners in place of the inline handlers. Until that
+ * refactor happens, no header beats an `unsafe-inline` one that admits
+ * everything inline.
  *
  * Mutations are POST-only and refuse cross-site browser requests: an Origin
  * must be exactly the origin of the Host the request arrived on (forwarded
@@ -31,6 +43,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 const { homeDataPath } = require('../lib/home.js');
@@ -38,8 +51,22 @@ const { homeDataPath } = require('../lib/home.js');
 const ROOT = path.join(__dirname, '..', '..');
 /** The dashboard is generated data, so it lives in AGENTQ_HOME. */
 const dashboardPath = () => homeDataPath('roi-dashboard.html');
+const DEFAULT_HOST = '127.0.0.1';
+
+/**
+ * The bind address: `HOST` when set and non-blank, loopback otherwise. A
+ * viewer that listens on every interface by default is published the moment
+ * it starts; making that an explicit value keeps the default safe without
+ * changing what an operator who asked for `0.0.0.0` gets. Exported so the
+ * default can be asserted without starting the server (or reaching a
+ * collector).
+ */
+function resolveBindHost(env = process.env) {
+  return (typeof env.HOST === 'string' && env.HOST.trim() !== '' ? env.HOST.trim() : DEFAULT_HOST);
+}
+
 const PORT = Number(process.env.PORT) || 8088;
-const HOST = process.env.HOST || '0.0.0.0';
+const HOST = resolveBindHost(process.env);
 const REFRESH_MS = (Number(process.env.REFRESH_MINUTES) || 30) * 60_000;
 const REFRESH_TOKEN = process.env.REFRESH_TOKEN || '';
 // Require token for non-localhost by default; localhost-only needs no token.
@@ -59,8 +86,37 @@ function atomicWriteFile(filePath, content) {
   }
 }
 
+/**
+ * Headers set on every response, whatever the route or status; the module
+ * header explains why there is no Content-Security-Policy.
+ */
+const BASE_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY',
+});
+
+function sendBaseHeaders(res) {
+  for (const [name, value] of Object.entries(BASE_HEADERS)) res.setHeader(name, value);
+}
+
+/**
+ * Compare a presented REFRESH_TOKEN with the configured one in constant time.
+ *
+ * Both sides are hashed first: `timingSafeEqual` throws unless its two
+ * buffers are the same length, and a plain `!==` stops at the first differing
+ * byte, which leaks how much of a guess was correct. A SHA-256 digest is
+ * always 32 bytes, so the comparison is fixed-size and constant-time whatever
+ * the caller sent — including a header of a different length or none at all.
+ */
+function tokenMatches(presented, expected) {
+  if (typeof presented !== 'string' || typeof expected !== 'string' || expected === '') return false;
+  const digest = value => crypto.createHash('sha256').update(value, 'utf8').digest();
+  return crypto.timingSafeEqual(digest(presented), digest(expected));
+}
+
 function authorizeMutation(req, res, { isLocalhost, refreshToken }) {
-  if (refreshToken && req.headers['x-refresh-token'] !== refreshToken) {
+  if (refreshToken && !tokenMatches(req.headers['x-refresh-token'], refreshToken)) {
     res.writeHead(403, { 'Content-Type': 'text/plain' });
     res.end('forbidden');
     return false;
@@ -178,6 +234,9 @@ function makeRebuild(state, { htmlPath = dashboardPath() } = {}) {
 function createRequestHandler({ isLocalhost, refreshToken, rebuild, state, htmlPath = dashboardPath(), minManualRefreshMs = MIN_MANUAL_REFRESH_MS }) {
   return async (req, res) => {
     const url = (req.url || '/').split('?')[0];
+    // Set before any route decides a status, so a 403/404/503 carries them
+    // too — the mutated routes are exactly where nosniff matters most.
+    sendBaseHeaders(res);
 
     if (url === '/healthz') {
       // A server that has never completed a build can't serve a real
@@ -211,7 +270,7 @@ function createRequestHandler({ isLocalhost, refreshToken, rebuild, state, htmlP
         // an explicitly configured credential.
         // Header, not a URL query string — a query-string token ends up in
         // browser history, proxy/access logs, and Referer headers.
-        if (req.headers['x-refresh-token'] !== refreshToken) {
+        if (!tokenMatches(req.headers['x-refresh-token'], refreshToken)) {
           res.writeHead(403, { 'Content-Type': 'text/plain' });
           return res.end('forbidden');
         }
@@ -395,4 +454,4 @@ if (require.main === module) {
 }
 
 module.exports = {
-  atomicWriteFile, createServer, createRequestHandler, makeRebuild };
+  atomicWriteFile, createServer, createRequestHandler, makeRebuild, resolveBindHost };

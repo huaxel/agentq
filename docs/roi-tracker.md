@@ -520,8 +520,20 @@ The Compose file binds only to `127.0.0.1`. For tailnet access:
 tailscale serve --bg 8088
 ```
 
+The server itself listens on `127.0.0.1` by default: publishing the dashboard
+on every interface has to be asked for with `HOST`. Inside a container that
+loopback is the container's own namespace, so the image and the Compose service
+set `HOST=0.0.0.0` explicitly and Compose publishes it on host loopback only
+(`127.0.0.1:8088`). Binding `0.0.0.0` on a real host publishes the dashboard,
+`/healthz` and `/benchmark-models` to anyone who can reach the port, and
+`REFRESH_TOKEN` does not change that: it gates mutations only.
+
 Remote mutation endpoints (`POST /refresh` and `/benchmark`) require
-`REFRESH_TOKEN`; send it in `X-Refresh-Token`, never in a query string.
+`REFRESH_TOKEN`; send it in `X-Refresh-Token`, never in a query string. The
+token gates mutations and nothing else — `/`, `/index.html`, `/healthz` and
+`/benchmark-models` never consult it, so a configured token leaves every read
+unauthenticated on whatever interface the operator explicitly exposed (loopback
+unless `HOST` says otherwise). Exposing less is the only way to protect them.
 
 Both are `POST` only, and both refuse a request that a browser page on another
 site could have made: `Sec-Fetch-Site: cross-site` is rejected, and an `Origin`
@@ -547,6 +559,32 @@ that, both check the cross-site/origin rules (`403`), then the
 `Content-Type: application/json` (`415`) — it edits the registry, so an untyped
 body is refused instead of parsed. `/refresh` stays bodyless and needs no media
 type.
+
+The configured `REFRESH_TOKEN` is compared as a fixed-size digest: the
+presented value and the configured one are both SHA-256 hashed and the two
+32-byte digests are compared with `crypto.timingSafeEqual`. Only that digest
+comparison is constant-time — the hashing is not, and neither is the rest of the
+request handling. The guarantee is narrow: a guess of any length, including a
+missing header, reaches a comparison of two equal-length buffers rather than one
+whose cost varies with what was sent.
+
+Every response — including the `403`/`404`/`503` ones — carries
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+`X-Frame-Options: DENY`. A restrictive `Content-Security-Policy` is
+intentionally deferred, not ruled out and not pointless. It is not sent yet
+because the dashboard is a single file whose `<script>` is inline and whose
+handlers are inline attributes: a policy narrow enough to be worth having needs
+hashes (or a nonce) for the script and delegated listeners replacing the inline
+handlers, which is a markup refactor. `unsafe-inline` would be the shortcut that
+avoids that work, and a header that admits everything inline is worth less than
+no header at all.
+
+The dashboard's *Benchmarks — add missing models* table is the front end of
+`/benchmark`. It pre-fills from `/benchmark-models`, builds each row with DOM
+nodes and writes model names, stored scores and the save confirmation through
+`textContent`/`.value`, so a name or value containing markup characters is shown
+as text instead of being parsed. The field names it posts (`INT`, `COD`, …,
+`speed`) and the stored registry shape are unchanged.
 
 ## Configuration checklist
 

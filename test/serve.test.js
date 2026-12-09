@@ -1,9 +1,11 @@
 'use strict';
 /**
  * Unit tests for serve.js's request handler — /healthz, /refresh auth+method
- * gating, and the dashboard/404 routes. Uses a fake `rebuild` (no live network
- * fetch, no real pipeline run) and injected state so these are fast and
- * hermetic. Run with `npm test`.
+ * gating, the dashboard/404 routes, the loopback bind default (and the
+ * container's explicit wildcard bind), the headers set on every response, and
+ * the token comparison. Uses a fake `rebuild` (no live network fetch, no real
+ * pipeline run) and injected state so these are fast and hermetic. Run with
+ * `npm test`.
  */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,7 +14,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { createServer, atomicWriteFile } = require('../src/roi-tracker/serve.js');
+const { createServer, atomicWriteFile, resolveBindHost } = require('../src/roi-tracker/serve.js');
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'serve-test-'));
@@ -63,6 +65,31 @@ test('atomicWriteFile replaces artifacts and cleans failed temporary writes', ()
   assert.deepEqual(fs.readdirSync(root), ['artifact.html']);
 });
 
+// --- safe defaults ---
+
+test('the default bind address is loopback and an explicit HOST still wins', () => {
+  // Asserted on the seam, not by starting the server: the default must hold
+  // without a collector, a build, or a live pricing fetch.
+  assert.equal(resolveBindHost({}), '127.0.0.1');
+  assert.equal(resolveBindHost({ HOST: '' }), '127.0.0.1');
+  assert.equal(resolveBindHost({ HOST: '   ' }), '127.0.0.1');
+  assert.equal(resolveBindHost({ HOST: '0.0.0.0' }), '0.0.0.0');
+  assert.equal(resolveBindHost({ HOST: '::1' }), '::1');
+});
+
+test('the container keeps its explicit wildcard bind and is published on host loopback only', () => {
+  const root = path.join(__dirname, '..');
+  const dockerfile = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /^ENV .*\bHOST=0\.0\.0\.0\b/m,
+    'the image sets HOST itself now that the server default is loopback');
+
+  const compose = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
+  assert.match(compose, /^\s+HOST:\s*"0\.0\.0\.0"\s*$/m,
+    'the service must not inherit the loopback default: inside a container that is its own namespace');
+  assert.match(compose, /^\s+-\s*"127\.0\.0\.1:8088:8088"\s*$/m,
+    'the published port stays on host loopback');
+});
+
 // --- /healthz ---
 
 test('/healthz returns 503 before any build has ever completed', async () => {
@@ -85,6 +112,42 @@ test('/healthz returns 200 once a build has completed, even if the most recent r
     assert.equal(body.healthy, true);
     assert.equal(body.ok, false, 'ok still reflects the most recent error');
   } finally { await closeServer(ctx); }
+});
+
+// --- response headers ---
+
+test('every response carries the basic headers, and no CSP is pretended', async () => {
+  // A scratch home, so /benchmark-models answers its 500 path instead of
+  // reading (or echoing) the real registry.
+  const previous = process.env.AGENTQ_HOME;
+  process.env.AGENTQ_HOME = tmpdir();
+  const ctx = await makeTestServer({ isLocalhost: true, refreshToken: 'secret' });
+  fs.writeFileSync(ctx.htmlPath, '<html>dashboard</html>');
+  try {
+    const cases = [
+      { path: '/healthz' },
+      { path: '/' },
+      { path: '/nope' },
+      { path: '/benchmark-models' }, // 500
+      { path: '/refresh' }, // 405
+      { path: '/benchmark' }, // 404 without POST
+      { path: '/refresh', method: 'POST', headers: { 'X-Refresh-Token': 'wrong' } }, // 403
+    ];
+    for (const c of cases) {
+      const res = await fetch(c.path, { port: ctx.port, method: c.method, headers: c.headers });
+      const where = `${c.method || 'GET'} ${c.path} -> ${res.status}`;
+      assert.equal(res.headers['x-content-type-options'], 'nosniff', where);
+      assert.equal(res.headers['referrer-policy'], 'no-referrer', where);
+      assert.equal(res.headers['x-frame-options'], 'DENY', where);
+      assert.equal(res.headers['content-security-policy'], undefined,
+        `${where}: the dashboard needs inline script and inline handlers, so any policy sent would allow unsafe-inline and claim a protection it does not give`);
+    }
+    assert.deepEqual(ctx.calls, [], 'no rebuild from the read/gate cases');
+  } finally {
+    await closeServer(ctx);
+    if (previous === undefined) delete process.env.AGENTQ_HOME;
+    else process.env.AGENTQ_HOME = previous;
+  }
 });
 
 // --- /refresh: localhost bypasses auth entirely ---
@@ -159,6 +222,52 @@ test('/refresh succeeds on POST with the correct X-Refresh-Token header', async 
     assert.equal(res.status, 303);
     assert.deepEqual(ctx.calls, ['manual']);
   } finally { await closeServer(ctx); }
+});
+
+test('/refresh compares the token by digest, so any length is refused identically', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true, refreshToken: 'secret' });
+  try {
+    // A length-sensitive comparison either throws on unequal lengths or
+    // answers differently; either way the observable is "still 403, no 500".
+    for (const presented of ['', 's', 'secret-but-much-longer', 'secreT']) {
+      const res = await fetch('/refresh', { port: ctx.port, method: 'POST', headers: { 'X-Refresh-Token': presented } });
+      assert.equal(res.status, 403, `token ${JSON.stringify(presented)} must be refused`);
+    }
+    assert.equal(ctx.calls.length, 0);
+
+    const ok = await fetch('/refresh', { port: ctx.port, method: 'POST', headers: { 'X-Refresh-Token': 'secret' } });
+    assert.equal(ok.status, 303, 'the exact configured token is still accepted');
+    assert.deepEqual(ctx.calls, ['manual']);
+  } finally { await closeServer(ctx); }
+});
+
+test('/benchmark enforces the same token, and writes nothing without it', async () => {
+  const home = tmpdir();
+  fs.mkdirSync(path.join(home, 'data'), { recursive: true });
+  const registryPath = path.join(home, 'data', 'benchmark-inputs.json');
+  const previous = process.env.AGENTQ_HOME;
+  process.env.AGENTQ_HOME = home;
+  const ctx = await makeTestServer({ isLocalhost: false, refreshToken: 'secret' });
+  try {
+    const body = JSON.stringify({ model: 'test/token-gate', GPQA: 90 });
+    const base = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
+
+    let res = await fetch('/benchmark', { port: ctx.port, method: 'POST', headers: base, body });
+    assert.equal(res.status, 403);
+    res = await fetch('/benchmark', { port: ctx.port, method: 'POST', headers: { ...base, 'X-Refresh-Token': 'wrong-and-longer' }, body });
+    assert.equal(res.status, 403);
+    assert.equal(fs.existsSync(registryPath), false, 'a refused save must not touch the registry');
+
+    res = await fetch('/benchmark', { port: ctx.port, method: 'POST', headers: { ...base, 'X-Refresh-Token': 'secret' }, body });
+    assert.equal(res.status, 200, res.body);
+    const written = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+    assert.deepEqual(written.models, [{ model: 'test/token-gate', gpqa: 90 }]);
+    assert.deepEqual(ctx.calls, ['benchmark-added']);
+  } finally {
+    await closeServer(ctx);
+    if (previous === undefined) delete process.env.AGENTQ_HOME;
+    else process.env.AGENTQ_HOME = previous;
+  }
 });
 
 test('/benchmark is disabled for non-localhost access without REFRESH_TOKEN', async () => {
