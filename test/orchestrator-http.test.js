@@ -486,7 +486,8 @@ test('POST /api/tasks/:id/approve marks task as approved', async () => {
 test('POST /api/tasks/:id/reject marks task as rejected', async () => {
   const { server, db, port } = await makeTestServer();
   try {
-    const task = require('../src/queue/db.js').createTask(db, {
+    const dbMod = require('../src/queue/db.js');
+    const task = dbMod.createTask(db, {
       kind: 'prompt', prompt: 'reject me', approval_required: 1,
     });
     const res = await fetchJSON(`/api/tasks/${task.id}/reject`, {
@@ -494,7 +495,16 @@ test('POST /api/tasks/:id/reject marks task as rejected', async () => {
     });
     assert.equal(res.status, 200);
     assert.equal(res.data.status, 'rejected');
-    assert.equal(res.data.approved_by, 'reviewer');
+    // The response is the stored row, and a rejection is not an approval: no
+    // approval field may carry the rejector's name.
+    assert.equal(res.data.approved_by, null);
+    assert.equal(res.data.approved_at, null);
+    // A rejection finishes the task, which is what age-based pruning reads.
+    assert.ok(!Number.isNaN(Date.parse(res.data.finished_at)), 'finished_at is a valid timestamp');
+    // The rejector is recorded on the event, its only home.
+    const rejected = dbMod.listTaskEvents(db, task.id).filter(e => e.event === 'rejected');
+    assert.equal(rejected.length, 1);
+    assert.equal(JSON.parse(rejected[0].payload).rejected_by, 'reviewer');
   } finally { await closeServer({ server, db }); }
 });
 

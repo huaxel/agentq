@@ -7,10 +7,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { openDb, initSchema, createTask, claimNextTask, completeTask,
+const { openDb, initSchema, createTask, claimNextTask, claimTaskById, completeTask,
   failTask, setRateLimit, getRateLimits, getActiveLeases,
-  leaseResource, approveTask, rejectTask, listPendingApprovals,
-  getProviderUtilization, } = require('../src/queue/db.js');
+  leaseResource, approveTask, rejectTask, requeueTask, pruneCompletedTasks,
+  getTask, listPendingApprovals, getProviderUtilization, } = require('../src/queue/db.js');
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'orchestrator-approval-'));
@@ -70,15 +70,25 @@ test('rejectTask marks task as rejected and prevents claiming', () => {
 
     const rejected = rejectTask(db, task.id, 'reviewer', 'incomplete spec');
     assert.equal(rejected.status, 'rejected');
-    assert.equal(rejected.approved_by, 'reviewer');
+    // Rejection is not an approval: the rejector is never written to
+    // approved_by, and the row keeps no approval of its own.
+    assert.equal(rejected.approved_by, null);
+    assert.equal(rejected.approved_at, null);
+    assert.equal(rejected.approval_required, 0);
+    assert.ok(rejected.finished_at, 'a rejection finishes the task');
 
     // Should not be claimable
     const claimed = claimNextTask(db, 'worker-1', {});
     assert.equal(claimed, null);
 
-    // Check events
+    // Check events: rejection attribution lives there, and only there.
     const events = db.prepare('SELECT * FROM task_events WHERE task_id = ?').all(task.id);
-    assert.ok(events.some(e => e.event === 'rejected'));
+    const rejectedEvent = events.find(e => e.event === 'rejected');
+    assert.ok(rejectedEvent);
+    assert.deepEqual(JSON.parse(rejectedEvent.payload), {
+      rejected_by: 'reviewer',
+      reason: 'incomplete spec',
+    });
   } finally { closeDb({ db }); }
 });
 
@@ -436,6 +446,185 @@ test('rejected task remains unclaimable', () => {
 
     const claimed = claimNextTask(db, 'worker-1', {});
     assert.equal(claimed, null);
+  } finally { closeDb({ db }); }
+});
+
+// --- Rejection metadata kept apart from approval state ---
+
+test('rejectTask clears a prior approval and returns the persisted row', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'approved then rejected', approval_required: 1 });
+    const approved = approveTask(db, task.id, 'lead-1');
+    assert.equal(approved.approved_by, 'lead-1');
+
+    const rejected = rejectTask(db, task.id, 'reviewer', 'superseded');
+    // Return shape: the caller sees the row as stored, never an approval the
+    // rejection just cleared.
+    assert.deepEqual(rejected, getTask(db, task.id));
+    assert.equal(rejected.status, 'rejected');
+    assert.equal(rejected.approved_by, null);
+    assert.equal(rejected.approved_at, null);
+    assert.equal(rejected.approval_required, 0);
+    assert.ok(rejected.finished_at);
+
+    // The earlier approval is not erased from history, only from the row.
+    const approveEvent = db.prepare(
+      "SELECT payload FROM task_events WHERE task_id = ? AND event = 'approved'",
+    ).get(task.id);
+    assert.equal(JSON.parse(approveEvent.payload).approved_by, 'lead-1');
+  } finally { closeDb({ db }); }
+});
+
+test('a rejected task cannot be approved without being requeued', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'rejected once', approval_required: 1 });
+    rejectTask(db, task.id, 'reviewer', 'not now');
+
+    // Approval is only meaningful for a task awaiting the decision: letting it
+    // through here would rewrite a refusal as an approval in place.
+    assert.throws(() => approveTask(db, task.id, 'lead-2'), /not found or already approved/);
+    assert.throws(() => rejectTask(db, task.id, 'reviewer', 'again'), /not in pending state/);
+    assert.equal(getTask(db, task.id).status, 'rejected');
+    assert.equal(getTask(db, task.id).approved_by, null);
+  } finally { closeDb({ db }); }
+});
+
+test('requeueTask on a rejected task requires a fresh approval', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'rejected then requeued', approval_required: 1 });
+    rejectTask(db, task.id, 'reviewer', 'rework the spec');
+
+    const requeued = requeueTask(db, task.id);
+    assert.equal(requeued.status, 'pending');
+    assert.equal(requeued.approval_required, 1);
+    assert.equal(requeued.approved_by, null);
+    assert.equal(requeued.approved_at, null);
+    assert.equal(requeued.finished_at, null);
+
+    // The rerun stays refused until a human approves it again.
+    assert.equal(claimNextTask(db, 'worker-1', {}), null);
+    const refused = claimTaskById(db, task.id, 'worker-1', {});
+    assert.ok(refused && refused.refused, 'an unapproved rerun must be refused');
+    assert.match(refused.refused, /requires human approval/);
+
+    approveTask(db, task.id, 'lead-2');
+    const claimed = claimTaskById(db, task.id, 'worker-1', {});
+    assert.ok(claimed && claimed.id === task.id, 'a fresh approval unblocks the rerun');
+  } finally { closeDb({ db }); }
+});
+
+test('requeueTask re-arms approval for legacy rejected rows without a migration', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'legacy rejected row', approval_required: 1 });
+    // The shape older rejections left behind: the rejector stored in
+    // approved_by and no finished_at. Seeded directly because only the old
+    // lifecycle could produce it; no schema change is needed to read it back.
+    db.prepare(`UPDATE tasks SET status = 'rejected', approved_by = 'legacy-reviewer',
+                approved_at = NULL, finished_at = NULL WHERE id = ?`).run(task.id);
+
+    const requeued = requeueTask(db, task.id);
+    assert.equal(requeued.status, 'pending');
+    assert.equal(requeued.approval_required, 1);
+    assert.equal(requeued.approved_by, null);
+    assert.equal(getTask(db, task.id).approved_by, null);
+
+    const refused = claimTaskById(db, task.id, 'worker-1', {});
+    assert.ok(refused && refused.refused, 'a legacy rejector must not authorise the rerun');
+    assert.match(refused.refused, /requires human approval/);
+  } finally { closeDb({ db }); }
+});
+
+test('requeueTask preserves approval for a non-rejected rerun', () => {
+  const { db } = makeDb();
+  try {
+    // A run that succeeded keeps its approval: rerunning approved work does
+    // not re-open the decision.
+    const task = createTask(db, { kind: 'prompt', prompt: 'approved and ran', approval_required: 1 });
+    const approved = approveTask(db, task.id, 'lead-1');
+    const first = claimNextTask(db, 'worker-1', {});
+    assert.equal(first.id, task.id);
+    completeTask(db, task.id, { status: 'succeeded' },
+      { claimedBy: 'worker-1', claimToken: first.claim_token });
+
+    const requeued = requeueTask(db, task.id);
+    assert.equal(requeued.status, 'pending');
+    assert.equal(requeued.approval_required, 0);
+    assert.equal(requeued.approved_by, approved.approved_by);
+    assert.equal(requeued.approved_at, approved.approved_at);
+    assert.equal(claimTaskById(db, task.id, 'worker-2', {}).id, task.id);
+
+    // A failed run keeps it too (terminal state seeded, as elsewhere).
+    const failed = createTask(db, { kind: 'prompt', prompt: 'approved and failed', approval_required: 1 });
+    const failedApproved = approveTask(db, failed.id, 'lead-1');
+    db.prepare("UPDATE tasks SET status = 'failed', finished_at = ? WHERE id = ?")
+      .run('2000-01-01T00:00:00.000Z', failed.id);
+
+    const failedRequeued = requeueTask(db, failed.id);
+    assert.equal(failedRequeued.approval_required, 0);
+    assert.equal(failedRequeued.approved_by, failedApproved.approved_by);
+    assert.equal(claimTaskById(db, failed.id, 'worker-3', {}).id, failed.id);
+  } finally { closeDb({ db }); }
+});
+
+test('requeueTask leaves the source and trust level of a rejected task intact', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, {
+      kind: 'prompt', prompt: 'locally owned rejection',
+      approval_required: 1, source: 'cli', trust_level: 'untrusted',
+    });
+    rejectTask(db, task.id, 'reviewer', 'stale');
+
+    const requeued = requeueTask(db, task.id);
+    // The local-source policy keys on source; a requeue must not rewrite the
+    // inputs it reads.
+    assert.equal(requeued.source, 'cli');
+    assert.equal(requeued.trust_level, 'untrusted');
+    assert.equal(requeued.approval_required, 1);
+  } finally { closeDb({ db }); }
+});
+
+test('an aged rejected task is pruned after its retention window', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'rejected and old', approval_required: 1 });
+    rejectTask(db, task.id, 'reviewer', 'stale');
+    assert.ok(getTask(db, task.id).finished_at, 'age pruning reads finished_at');
+
+    // Inside the window it is kept, outside it is removed. A negative age
+    // puts the cutoff in the future: the same comparison a 30-day-old
+    // rejection makes, without waiting or rewriting the row.
+    assert.deepEqual(pruneCompletedTasks(db, 30), { pruned: 0, ids: [] });
+    assert.deepEqual(pruneCompletedTasks(db, -1), { pruned: 1, ids: [task.id] });
+    assert.equal(getTask(db, task.id), undefined);
+  } finally { closeDb({ db }); }
+});
+
+test('a rejected prerequisite is kept while a dependent can still run', () => {
+  const { db } = makeDb();
+  try {
+    const parent = createTask(db, { kind: 'prompt', prompt: 'rejected prerequisite', approval_required: 1 });
+    rejectTask(db, parent.id, 'reviewer', 'rework');
+    const child = createTask(db, { kind: 'prompt', prompt: 'dependent work', depends_on: [parent.id] });
+
+    // The dependent has not succeeded, so the terminal prerequisite stays
+    // even though it is outside the retention window, and it does not
+    // unblock the dependent.
+    assert.deepEqual(pruneCompletedTasks(db, -1), { pruned: 0, ids: [] });
+    assert.ok(getTask(db, parent.id));
+    assert.equal(claimNextTask(db, 'worker-1', {}), null);
+
+    db.prepare("UPDATE tasks SET status = 'failed', finished_at = ? WHERE id = ?")
+      .run('2000-01-01T00:00:00.000Z', child.id);
+    const pruned = pruneCompletedTasks(db, -1);
+    assert.equal(pruned.pruned, 2);
+    assert.ok(pruned.ids.includes(parent.id));
+    assert.ok(pruned.ids.includes(child.id));
+    assert.equal(getTask(db, parent.id), undefined);
   } finally { closeDb({ db }); }
 });
 

@@ -1065,6 +1065,10 @@ const REQUEUEABLE_STATUSES = ['succeeded', 'failed', 'unverified', 'rejected'];
  * cannot inherit stale worktree/usage/verification evidence, and `attempts`
  * restarts because a requeue is an explicit new run, not a store-level retry.
  *
+ * Requeuing a REJECTED task also clears any approval and sets
+ * approval_required, so the rerun needs a fresh human approval. Other
+ * terminal statuses keep their approval: their rerun was never refused.
+ *
  * @param {object} db
  * @param {string} taskId full task id
  * @param {object} [options]
@@ -1086,11 +1090,25 @@ function requeueTask(db, taskId, { model = null, provider = null } = {}) {
     // A model change must not keep the previous model's provider: the next
     // claim would acquire rate-limit leases against the wrong path.
     const nextProvider = model ? (provider || null) : task.provider;
+    // A rejected task must not inherit an approval: the rejection stands as
+    // the human decision until someone approves this rerun. Rows rejected
+    // before rejection metadata was separated stored the rejector in
+    // approved_by, so clearing it here covers them without a migration —
+    // otherwise that name would satisfy the approval gate and run the task.
+    // Every other terminal status keeps its approval: rerunning work that
+    // already passed review does not re-open that decision.
+    const requiresFreshApproval = task.status === 'rejected';
+    const nextApprovalRequired = requiresFreshApproval ? 1 : task.approval_required;
+    const nextApprovedBy = requiresFreshApproval ? null : task.approved_by;
+    const nextApprovedAt = requiresFreshApproval ? null : task.approved_at;
     db.prepare(`
       UPDATE tasks SET
         status = 'pending',
         model = ?,
         provider = ?,
+        approval_required = ?,
+        approved_by = ?,
+        approved_at = ?,
         claimed_by = NULL,
         claim_token = NULL,
         lease_expires_at = NULL,
@@ -1100,11 +1118,11 @@ function requeueTask(db, taskId, { model = null, provider = null } = {}) {
         result = NULL,
         attempts = 0
       WHERE id = ?
-    `).run(nextModel, nextProvider, taskId);
+    `).run(nextModel, nextProvider, nextApprovalRequired, nextApprovedBy, nextApprovedAt, taskId);
     db.prepare(`
       INSERT INTO task_events (task_id, event, payload, created_at)
       VALUES (?, 'requeued', ?, ?)
-    `).run(taskId, json({ manual: true, model: nextModel, provider: nextProvider, previous_status: task.status }), nowIso());
+    `).run(taskId, json({ manual: true, model: nextModel, provider: nextProvider, previous_status: task.status, fresh_approval_required: requiresFreshApproval }), nowIso());
     db.exec('COMMIT');
     releaseLeasesForTask(db, taskId);
     return {
@@ -1112,6 +1130,9 @@ function requeueTask(db, taskId, { model = null, provider = null } = {}) {
       status: 'pending',
       model: nextModel,
       provider: nextProvider,
+      approval_required: nextApprovalRequired,
+      approved_by: nextApprovedBy,
+      approved_at: nextApprovedAt,
       claimed_by: null,
       claim_token: null,
       lease_expires_at: null,
@@ -1397,11 +1418,23 @@ function approveTask(db, taskId, approvedBy) {
 
 /**
  * Reject a pending task. Marks it as 'rejected' (terminal).
+ *
+ * A rejection is a decision, never an approval: who rejected it and why live
+ * only in the 'rejected' event, while the approval columns are cleared so a
+ * rejected row cannot be read back as approved. `approval_required` is
+ * resolved to 0 because the approval question was answered (with a refusal)
+ * — a rejected row still carrying approval_required = 1 would show up in the
+ * dashboard's pending-approval card, and approveTask() would accept it.
+ *
+ * The rejection also finishes the task, which is what makes it eligible for
+ * age-based pruning. requeueTask() re-arms approval_required, so a rejected
+ * task needs a fresh human approval before it can run again.
+ *
  * @param {object} db - Database connection
  * @param {string} taskId - Task ID to reject
  * @param {string} rejectedBy - Who rejected it
  * @param {string} [reason] - Optional rejection reason
- * @returns {object} Updated task
+ * @returns {object} Updated task, as persisted
  */
 function rejectTask(db, taskId, rejectedBy, reason) {
   const ts = nowIso();
@@ -1418,18 +1451,24 @@ function rejectTask(db, taskId, rejectedBy, reason) {
     db.prepare(`
       UPDATE tasks SET
         status = 'rejected',
-        approved_by = ?
+        approval_required = 0,
+        approved_by = NULL,
+        approved_at = NULL,
+        finished_at = ?
       WHERE id = ?
-    `).run(rejectedBy, taskId);
+    `).run(ts, taskId);
 
     db.prepare(`
       INSERT INTO task_events (task_id, event, payload, created_at)
       VALUES (?, 'rejected', ?, ?)
     `).run(taskId, json({ rejected_by: rejectedBy, reason }), ts);
 
+    // Return the persisted row, not a merge of the pre-update snapshot: the
+    // caller must not see the approval it just lost.
+    const updated = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
     db.exec('COMMIT');
 
-    return { ...task, status: 'rejected', approved_by: rejectedBy };
+    return updated;
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch { /* ignore rollback errors */ }
     throw err;
