@@ -34,6 +34,11 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Fixed read window for session files. Lines are assembled across windows, so
+// a single very long line costs memory proportional to its own length — lines
+// are never truncated or capped at this size.
+const READ_CHUNK_BYTES = 64 * 1024;
+
 const PI_SESSION_DIR = (() => {
   // Respect PI_CODING_AGENT_DIR if set (dotfiles or custom install).
   const codingAgentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
@@ -81,25 +86,37 @@ function normalizeProvider(provider) {
  * Parse a pi session JSONL file and extract assistant message usage data.
  * Returns an array of { provider, model, date, cost, inputTokens, outputTokens,
  * cacheReadTokens, cacheWriteTokens, totalTokens } objects.
+ *
+ * The file is read in fixed-size windows rather than slurped whole, so peak
+ * memory is proportional to the longest single line plus the entries returned
+ * — never constant: every matched assistant message is retained in full for
+ * the cross-store dedup and aggregation downstream, and the caller holds them
+ * all at once. Lines that straddle a window are assembled before parsing, so
+ * long lines stay intact and multi-byte UTF-8 sequences and CRLF pairs that
+ * span a window boundary decode exactly as an unsplit read would decode them.
+ *
+ * A read error discards everything parsed so far by throwing (the walker skips
+ * the file), matching the whole-file read it replaces: a file either yields all
+ * of its entries or none, never a partial result.
  */
 function parseSessionFile(filePath) {
   const entries = [];
-  const content = fs.readFileSync(filePath, 'utf8');
   // Current pi files begin with a session header carrying a stable UUID. Keep
   // the basename only as a fallback for older/minimal fixtures without one.
   let sessionId = filePath ? path.basename(filePath) : null;
-  for (const line of content.split('\n')) {
+
+  const handleLine = line => {
     const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!trimmed) return;
     try {
       const entry = JSON.parse(trimmed);
       if (entry.type === 'session' && entry.id) {
         sessionId = entry.id;
-        continue;
+        return;
       }
-      if (entry.type !== 'message') continue;
+      if (entry.type !== 'message') return;
       const msg = entry.message;
-      if (!msg || msg.role !== 'assistant') continue;
+      if (!msg || msg.role !== 'assistant') return;
 
       const provider = msg.provider;
       const model = msg.model;
@@ -113,7 +130,7 @@ function parseSessionFile(filePath) {
 
       // Date from the entry timestamp
       const date = entry.timestamp ? entry.timestamp.slice(0, 10) : null;
-      if (!date || !provider || !model) continue;
+      if (!date || !provider || !model) return;
 
       entries.push({
         // Intrinsic session UUID when present, basename for legacy files. Used
@@ -134,6 +151,59 @@ function parseSessionFile(filePath) {
     } catch {
       // Skip malformed lines
     }
+  };
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    // Reused read window: the file is never held whole.
+    const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    // Scratch buffer holding the line in progress. It doubles as needed, so a
+    // long line costs its own length once, not one copy per read window.
+    let line = Buffer.allocUnsafe(1024);
+    let lineBytes = 0;
+    const append = (source, from, to) => {
+      const needed = lineBytes + to - from;
+      if (needed > line.length) {
+        let capacity = line.length * 2;
+        while (capacity < needed) capacity *= 2;
+        const grown = Buffer.allocUnsafe(capacity);
+        line.copy(grown, 0, 0, lineBytes);
+        line = grown;
+      }
+      source.copy(line, lineBytes, from, to);
+      lineBytes = needed;
+    };
+    const flushLine = () => {
+      // A complete line is decoded in one step, so a multi-byte character split
+      // between two read windows still decodes as one character.
+      const text = line.toString('utf8', 0, lineBytes);
+      lineBytes = 0;
+      // Do not hold a giant scratch buffer for the rest of the scan.
+      if (line.length > READ_CHUNK_BYTES) line = Buffer.allocUnsafe(1024);
+      handleLine(text);
+    };
+
+    for (;;) {
+      const bytesRead = fs.readSync(fd, chunk, 0, READ_CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+      // '\n' is a single UTF-8 byte that never occurs inside another character's
+      // byte sequence, so scanning the raw window finds exactly the same line
+      // breaks a whole-file decode would find.
+      const window = chunk.subarray(0, bytesRead);
+      let start = 0;
+      let newline = window.indexOf(0x0a, start);
+      while (newline !== -1) {
+        append(window, start, newline);
+        flushLine();
+        start = newline + 1;
+        newline = window.indexOf(0x0a, start);
+      }
+      if (start < bytesRead) append(window, start, bytesRead);
+    }
+    // Final line with no terminating newline.
+    if (lineBytes > 0) flushLine();
+  } finally {
+    fs.closeSync(fd);
   }
   return entries;
 }
@@ -141,11 +211,24 @@ function parseSessionFile(filePath) {
 /**
  * Walk a session directory recursively, parsing all .jsonl files.
  * Returns an array of all parsed usage entries across all sessions.
+ *
+ * Entries are appended into one collector that is threaded through the
+ * recursion. Nothing is spread into a push(): a store with hundreds of
+ * thousands of entries would otherwise exceed V8's argument limit and throw
+ * RangeError instead of returning results.
+ *
+ * The returned array holds every parsed entry, so its memory is proportional to
+ * the store's entry count — the output array is not free, and a caller that
+ * keeps the result keeps all of it.
  */
 function walkSessionDir(sessionDir, opts = {}) {
   const allEntries = [];
   if (!fs.existsSync(sessionDir)) return allEntries;
+  collectSessionDir(sessionDir, opts, allEntries);
+  return allEntries;
+}
 
+function collectSessionDir(sessionDir, opts, out) {
   const sinceTime = opts.sinceTime;
   // Bind-mounted copies of the OTHER known session stores (e.g. tokscale's
   // view gets the dotfiles store bind-mounted into ~/.pi/agent/sessions/from-*)
@@ -165,21 +248,19 @@ function walkSessionDir(sessionDir, opts = {}) {
       }
       // Directory mtimes are cheap but not reliable for pruning nested files, so
       // recurse and let file-level mtimes decide what needs parsing.
-      const subEntries = walkSessionDir(fullPath, opts);
-      allEntries.push(...subEntries);
+      collectSessionDir(fullPath, opts, out);
     } else if (item.isFile() && item.name.endsWith('.jsonl')) {
       try {
         // Use a conservative mtime cutoff to avoid parsing gigabytes of stale
         // history; filterSince() still applies the exact inclusive date bound.
         if (sinceTime != null && fs.statSync(fullPath).mtimeMs < sinceTime) continue;
         const entries = parseSessionFile(fullPath);
-        allEntries.push(...entries);
+        for (const entry of entries) out.push(entry);
       } catch (e) {
         // Skip corrupt files
       }
     }
   }
-  return allEntries;
 }
 
 /**

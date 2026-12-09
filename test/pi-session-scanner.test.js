@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { scanPiSessions, defaultSessionDirs, aggregate } = require('../src/lib/pi-session-scanner.js');
+const { scanPiSessions, defaultSessionDirs, aggregate, parseSessionFile, walkSessionDir } = require('../src/lib/pi-session-scanner.js');
 
 function assistantLine(date, provider = 'umans', cost = 1) {
   return JSON.stringify({
@@ -17,6 +17,41 @@ function assistantLine(date, provider = 'umans', cost = 1) {
       usage: { cost: { total: cost }, input: 1, output: 2, totalTokens: 3 },
     },
   }) + '\n';
+}
+
+// Message line without a line terminator, so callers control the exact EOL.
+function messageLine({ date = '2026-06-28', provider = 'umans', model = 'test-model', cost = 1 } = {}) {
+  return JSON.stringify({
+    type: 'message',
+    timestamp: `${date}T12:00:00.000Z`,
+    message: {
+      role: 'assistant',
+      provider,
+      model,
+      usage: { cost: { total: cost }, input: 1, output: 2, totalTokens: 3 },
+    },
+  });
+}
+
+// A session header padded with an ASCII field to an exact byte length.
+function headerLineOfLength(byteLength, id = 'boundary-session') {
+  const empty = JSON.stringify({ type: 'session', version: 3, id, timestamp: '2026-06-28T12:00:00.000Z', padding: '' });
+  const pad = byteLength - Buffer.byteLength(empty);
+  assert.ok(pad >= 0, `header target ${byteLength} bytes is shorter than the bare header`);
+  return JSON.stringify({ type: 'session', version: 3, id, timestamp: '2026-06-28T12:00:00.000Z', padding: 'p'.repeat(pad) });
+}
+
+// The scanner assembles lines across fixed-size read windows. These candidates
+// cover the window in use and its neighbours, so a boundary regression is
+// caught even if the window size is retuned.
+const READ_WINDOWS = [8 * 1024, 64 * 1024, 256 * 1024];
+
+// Temp root for the boundary fixtures. Cleanup is registered on the test
+// context so it runs even when an assertion fails part way through.
+function boundaryDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-boundary-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
 }
 
 test('scanPiSessions dedupes the same session dir listed twice', () => {
@@ -199,4 +234,167 @@ test('scanPiSessions routes a self-hosted provider to the local path via provide
   assert.equal(result.providerRecords.length, 1);
   assert.equal(result.providerRecords[0].provider, 'homelab-llm');
   assert.equal(result.providerRecords[0].pathId, 'local');
+});
+
+// --- Bounded reads and whole-file atomicity (plan 022) ----------------------
+
+test('scanner parses multibyte characters that straddle a read window', t => {
+  for (const window of READ_WINDOWS) {
+    for (const token of ['é', '☃', '😀']) {
+      const dir = boundaryDir(t);
+      const base = messageLine({ model: token + '-tail' });
+      // Everything before the token is ASCII, so its UTF-16 index is also its
+      // byte offset. Padding pushes the token's first byte onto the last byte
+      // of the first read window; its remaining bytes land in the next window.
+      const pad = window - 1 - base.indexOf(token);
+      assert.ok(pad > 0, 'fixture must pad the line up to the window edge');
+      assert.ok(Buffer.byteLength(token) > 1);
+      const model = 'p'.repeat(pad) + token + '-tail';
+      fs.writeFileSync(
+        path.join(dir, 'unicode.jsonl'),
+        messageLine({ model }) + '\n' + messageLine({ model: 'after-token' }) + '\n' + messageLine({ model: 'final-no-newline' }),
+      );
+      assert.deepEqual(
+        walkSessionDir(dir, {}).map(e => e.model),
+        [model, 'after-token', 'final-no-newline'],
+        `window ${window}, token ${token}`,
+      );
+    }
+  }
+});
+
+test('scanner parses a header and CRLF pairs that straddle a read window', t => {
+  for (const window of READ_WINDOWS) {
+    const dir = boundaryDir(t);
+    const id = `crlf-${window}`;
+    // The header occupies exactly window - 1 bytes, so its '\r' is the last
+    // byte of the first window and its '\n' opens the second.
+    const header = headerLineOfLength(window - 1, id);
+    assert.equal(Buffer.byteLength(header), window - 1);
+    fs.writeFileSync(
+      path.join(dir, 'crlf.jsonl'),
+      header + '\r\n' + messageLine({ model: 'crlf-mid' }) + '\r\n' + messageLine({ model: 'crlf-final' }) + '\r',
+    );
+    const entries = walkSessionDir(dir, {});
+    assert.deepEqual(entries.map(e => e.model), ['crlf-mid', 'crlf-final'], `window ${window}`);
+    assert.equal(entries[0].sessionId, id, 'a header split by the window boundary must still set the session id');
+  }
+});
+
+test('scanner skips malformed lines and invalid UTF-8 that straddle a read window', t => {
+  for (const window of READ_WINDOWS) {
+    const dir = boundaryDir(t);
+    // Header of window - 2 bytes plus its '\n' leaves the next line starting at
+    // the last byte of the first window.
+    const header = headerLineOfLength(window - 2, 'malformed');
+    const broken = '{"type":"message","message":{"role":"assistant","model":"' + 'b'.repeat(30);
+    fs.writeFileSync(path.join(dir, 'broken.jsonl'), header + '\n' + broken + '\n' + messageLine({ model: 'survivor' }) + '\n');
+    assert.deepEqual(walkSessionDir(dir, {}).map(e => e.model), ['survivor'], `window ${window}`);
+
+    const bytesDir = boundaryDir(t);
+    const bytesHeader = Buffer.from(headerLineOfLength(window - 2, 'invalid-bytes') + '\n', 'utf8');
+    assert.equal(bytesHeader.length, window - 1);
+    fs.writeFileSync(path.join(bytesDir, 'bytes.jsonl'), Buffer.concat([
+      bytesHeader,
+      Buffer.from([0xff, 0xfe, 0x80]),
+      Buffer.from('\n' + messageLine({ model: 'after-invalid-bytes' }) + '\n', 'utf8'),
+    ]));
+    assert.deepEqual(walkSessionDir(bytesDir, {}).map(e => e.model), ['after-invalid-bytes'], `window ${window}`);
+  }
+});
+
+test('scanner keeps legitimate long lines intact instead of truncating them', t => {
+  const dir = boundaryDir(t);
+  const model = 'long-' + 'z'.repeat(300_000);
+  const line = messageLine({ model });
+  assert.ok(Buffer.byteLength(line) > 300_000);
+  fs.writeFileSync(path.join(dir, 'long.jsonl'), line + '\n' + messageLine({ model: 'tail' }));
+  const entries = parseSessionFile(path.join(dir, 'long.jsonl'));
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].model, model, 'long line must survive intact — no cap, no silent truncation');
+  assert.equal(entries[1].model, 'tail', 'final line without a newline must still be parsed');
+});
+
+test('a read error yields no partial file result', t => {
+  const dir = boundaryDir(t);
+  const failing = path.join(dir, 'failing.jsonl');
+  const healthy = path.join(dir, 'healthy.jsonl');
+  // Longer than one read window, so a failure can land after entries parsed.
+  fs.writeFileSync(
+    failing,
+    messageLine({ model: 'before-failure' }) + '\n' + messageLine({ model: 'long-' + 'y'.repeat(80 * 1024) }) + '\n' + messageLine({ model: 'never-reached' }) + '\n',
+  );
+  fs.writeFileSync(healthy, messageLine({ model: 'healthy' }) + '\n');
+  assert.equal(parseSessionFile(failing).length, 3, 'baseline read without the injected failure');
+
+  const realOpen = fs.openSync;
+  const realRead = fs.readSync;
+  const openedPath = new Map();
+  const readCount = new Map();
+  fs.openSync = (target, ...rest) => {
+    const fd = realOpen.call(fs, target, ...rest);
+    openedPath.set(fd, target);
+    readCount.set(fd, 0);
+    return fd;
+  };
+  fs.readSync = (fd, ...rest) => {
+    const reads = (readCount.get(fd) || 0) + 1;
+    readCount.set(fd, reads);
+    if (openedPath.get(fd) === failing && reads > 1) {
+      const err = new Error('EIO: simulated read failure');
+      err.code = 'EIO';
+      throw err;
+    }
+    return realRead.call(fs, fd, ...rest);
+  };
+  try {
+    assert.throws(() => parseSessionFile(failing), /simulated read failure/);
+    // The walker skips the unreadable file entirely: entries parsed before the
+    // failure must not surface as a partial result.
+    assert.deepEqual(walkSessionDir(dir, {}).map(e => e.model), ['healthy']);
+  } finally {
+    fs.openSync = realOpen;
+    fs.readSync = realRead;
+  }
+});
+
+test('scanPiSessions walks a wide nested store without dropping entries', t => {
+  const root = boundaryDir(t);
+  const mtime = new Date('2026-06-28T12:00:00Z');
+  const sessionIds = [];
+  const branch = (base, depth) => {
+    for (let b = 0; b < 3; b += 1) {
+      const dir = path.join(base, `d${b}`);
+      fs.mkdirSync(dir);
+      for (let f = 0; f < 3; f += 1) {
+        const file = path.join(dir, `s${f}.jsonl`);
+        const id = `wide-${sessionIds.length}`;
+        sessionIds.push(id);
+        fs.writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id, timestamp: '2026-06-28T12:00:00.000Z' }) + '\n' + assistantLine('2026-06-28', 'umans', 1));
+        fs.utimesSync(file, mtime, mtime);
+      }
+      if (depth > 1) branch(dir, depth - 1);
+    }
+  };
+  branch(root, 3);
+
+  const result = scanPiSessions('20260628', { umans: 'umans' }, { sessionDirs: [root] });
+  assert.equal(result.totalEntries, sessionIds.length);
+  assert.deepEqual(result.perPath, { umans: sessionIds.length });
+});
+
+test('walkSessionDir collects more entries than the argument-spread limit allows', t => {
+  // 200k entries in ONE subdirectory: the previous push(...subEntries)
+  // collector threw RangeError (Maximum call stack size exceeded) here instead
+  // of returning results.
+  const root = boundaryDir(t);
+  const nested = path.join(root, 'nested');
+  fs.mkdirSync(nested);
+  const line = messageLine() + '\n';
+  const perFile = 5000;
+  const files = 40;
+  for (let f = 0; f < files; f += 1) {
+    fs.writeFileSync(path.join(nested, `s${f}.jsonl`), line.repeat(perFile));
+  }
+  assert.equal(walkSessionDir(root, {}).length, perFile * files);
 });
