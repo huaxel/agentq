@@ -152,6 +152,7 @@ module.exports = {
   normalizeTier,
   summarizeRejections,
   noModelError,
+  providerFor,
   resolveAutoModel,
   storedTier,
 };

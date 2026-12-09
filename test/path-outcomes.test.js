@@ -39,10 +39,12 @@ const AGENTQ = require.resolve('../src/interfaces/cli/agentq.js');
 
 // Provider attribution reads the merged config from AGENTQ_HOME, so give the
 // in-process queue a temp home with a provider map instead of the real one.
+// `openrouter` maps to a path name that differs from the model's own prefix,
+// so a row filed under it can only come from the config map.
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-path-outcomes-home-'));
 fs.mkdirSync(path.join(HOME, 'config'), { recursive: true });
 fs.writeFileSync(path.join(HOME, 'config', 'roi.config.json'), JSON.stringify({
-  providerPathMap: { codex: 'codex', mistral: 'mistral' },
+  providerPathMap: { codex: 'codex', mistral: 'mistral', openrouter: 'openrouter-credits' },
 }));
 process.env.AGENTQ_HOME = HOME;
 
@@ -251,6 +253,27 @@ async function runAttempt(t, outcome, { executorBody, options = {}, gitRepo = fa
   return { result, rows };
 }
 
+/**
+ * Run one attempt for the claimed job of an explicit model with the job's
+ * provider absent — the shape the runner sees when nothing routed the job —
+ * through the real SQLite sink, and return the rows it recorded.
+ */
+async function runAttemptWithoutProvider(t, model) {
+  const root = tmpdir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = new SqliteSource(path.join(root, 'orchestrator.sqlite'));
+  await source.start();
+  t.after(() => source.stop());
+  const repo = makeRepo(root);
+  await source.enqueue({ repo, issue: 1, model, trusted: true, base: 'master' });
+  const claimed = await source.claimNext({ allowUntrusted: true });
+  assert.ok(claimed, 'the trusted job must be claimable');
+  const executor = makeExecutor(root, '#!/usr/bin/env bash\nexit 0\n');
+  const result = await runOnce({ ...claimed, provider: null }, { executor }, source);
+  assert.equal(result.status, 'succeeded');
+  return dbTasks.getPathOutcomes(source.db);
+}
+
 test('an exit-0 attempt records ok', async (t) => {
   const { result } = await runAttempt(t, { path: 'codex', outcome: 'ok' }, {
     executorBody: '#!/usr/bin/env bash\nexit 0\n',
@@ -322,6 +345,20 @@ test('an unattributable path skips the row instead of failing the job', async (t
   const result = await runOnce(job, { executor }, { sink: fakeSink });
   assert.equal(result.status, 'succeeded');
   assert.deepEqual(dbTasks.getPathOutcomes(source.db), []);
+});
+
+// A job with no provider still ran somewhere: the attempt books the path the
+// model itself attributes to, so its health is not lost from the record.
+test('an attempt whose job has no provider books the model attributed path', async (t) => {
+  const rows = await runAttemptWithoutProvider(t, 'openrouter/some-model');
+  assert.deepEqual(rows.map((row) => [row.path, row.outcome]), [['openrouter-credits', 'ok']]);
+});
+
+// The other half of the same rule: attribution is not a catch-all. A model the
+// config cannot place records nothing, rather than blaming a plausible path.
+test('an unrecognized model without a job provider stays unattributed', async (t) => {
+  const rows = await runAttemptWithoutProvider(t, 'unattributable-model-without-a-provider-separator');
+  assert.deepEqual(rows, [], 'no row may be filed against a guessed path');
 });
 
 test('a recording failure never fails the job', async (t) => {
