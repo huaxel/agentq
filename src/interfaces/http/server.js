@@ -76,8 +76,26 @@ function createServer(db, resolveAutoModel = null, options = {}) {
   return http.createServer((req, res) => handleRequest(req, res, db, resolveAutoModel, options));
 }
 
-function main(argv) {
+/**
+ * Start the orchestrator.
+ *
+ * `control` is the lifecycle seam: it defaults to the real timer, DB, server,
+ * signal and process hooks, so production behavior is exactly what the
+ * defaults do. Tests pass fakes to observe startup refusal, periodic recovery
+ * and shutdown without sending real signals, sleeping, or binding twice.
+ */
+function main(argv, control = {}) {
   const opts = parseArgs(argv);
+  const {
+    env = process.env,
+    setInterval: startInterval = setInterval,
+    clearInterval: stopInterval = clearInterval,
+    openDb: openDatabase = openDb,
+    createServer: makeServer = createServer,
+    onSignal = (signal, handler) => process.once(signal, handler),
+    setExitCode = (code) => { process.exitCode = code; },
+    exit = (code) => process.exit(code),
+  } = control;
 
   if (opts.help) {
     console.log(`Usage: node src/interfaces/http/server.js [options] [command]`);
@@ -105,7 +123,7 @@ function main(argv) {
   if (opts.migrate) {
     // Same one-shot import as `agentq import-log`; it never runs continuously.
     const logPath = opts.log ? path.resolve(opts.log) : homeDataPath('agentq.log');
-    const db = openDb(opts.db);
+    const db = openDatabase(opts.db);
     initSchema(db);
     try {
       const result = dbModule.migrateAgentqLog(db, logPath);
@@ -117,7 +135,7 @@ function main(argv) {
   }
 
   if (opts.recover) {
-    const db = openDb(opts.db);
+    const db = openDatabase(opts.db);
     initSchema(db);
     const result = dbModule.recoverExpiredTasks(db, 60);
     console.log(`Recovered ${result.recovered} expired task(s)`);
@@ -125,9 +143,9 @@ function main(argv) {
     return;
   }
 
-  if (!isLoopbackHost(opts.host) && !process.env.AUTH_TOKEN) {
+  if (!isLoopbackHost(opts.host) && !env.AUTH_TOKEN) {
     console.error('Refusing to bind orchestrator beyond localhost without AUTH_TOKEN');
-    process.exitCode = 1;
+    setExitCode(1);
     return;
   }
 
@@ -140,11 +158,11 @@ function main(argv) {
       getCapacity({ quotaPath: opts.quota });
     } catch (err) {
       console.error(`Failed to load config/quota: ${err.message}`);
-      process.exit(1);
+      exit(1);
     }
   }
 
-  const db = openDb(opts.db);
+  const db = openDatabase(opts.db);
   initSchema(db);
 
   // Auto routing re-reads runnables, ROI scores and quota rather than closing
@@ -168,7 +186,7 @@ function main(argv) {
   // pending so they can be re-claimed, instead of leaving them stuck
   // until an operator runs `node server.js recover` manually.
   const CLEANUP_INTERVAL_MS = opts.cleanupIntervalMinutes * 60 * 1000;
-  const recoveryTimer = setInterval(() => {
+  const recoveryTimer = startInterval(() => {
     try {
       // Recover expired running tasks
       const result = dbModule.recoverExpiredTasks(db, opts.recoveryMinutes);
@@ -191,33 +209,33 @@ function main(argv) {
     }
   }, CLEANUP_INTERVAL_MS);
 
-  const server = createServer(db, resolveAutoModel);
+  const server = makeServer(db, resolveAutoModel);
 
   let shuttingDown = false;
   const shutdown = signal => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`\nReceived ${signal}; shutting down...`);
-    clearInterval(recoveryTimer);
+    stopInterval(recoveryTimer);
     closeSseClients();
     const forceTimer = setTimeout(() => server.closeAllConnections(), 10_000);
     server.close(() => {
       clearTimeout(forceTimer);
-      try { db.close(); } finally { process.exit(0); }
+      try { db.close(); } finally { exit(0); }
     });
   };
-  process.once('SIGINT', () => shutdown('SIGINT'));
-  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  onSignal('SIGINT', () => shutdown('SIGINT'));
+  onSignal('SIGTERM', () => shutdown('SIGTERM'));
 
   // Allow the timer to keep the process alive (setInterval already does).
-  server.on('close', () => clearInterval(recoveryTimer));
+  server.on('close', () => stopInterval(recoveryTimer));
 
   server.listen(opts.port, opts.host, () => {
     console.log(`Orchestrator running on http://${opts.host}:${opts.port}`);
     console.log(`  Dashboard: http://${opts.host}:${opts.port}/`);
     console.log(`  REST API:  http://${opts.host}:${opts.port}/api/tasks`);
     console.log(`  Database:  ${opts.db}`);
-    if (process.env.AUTH_TOKEN) {
+    if (env.AUTH_TOKEN) {
       console.log(`  Auth:      Bearer token enabled`);
     }
   });
@@ -227,4 +245,4 @@ if (require.main === module) {
   main(process.argv.slice(2));
 }
 
-module.exports = { createServer, handleRequest, DASHBOARD_HTML, memoizeWithTtl };
+module.exports = { main, createServer, handleRequest, DASHBOARD_HTML, memoizeWithTtl };
