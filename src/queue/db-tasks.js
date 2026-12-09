@@ -2,8 +2,7 @@
 
 /**
  * Orchestrator task lifecycle — task CRUD, claiming, completion, approval,
- * dependencies, events, usage, and pruning. Requires node:sqlite
- * (Node >= 22.5.0).
+ * dependencies, events, and pruning. Requires node:sqlite (Node >= 22.5.0).
  */
 
 const fs = require('node:fs');
@@ -12,7 +11,27 @@ const { DatabaseSync } = require('node:sqlite');
 const { nowIso, uuidv4, json, parseJson } = require('./db-helpers.js');
 const { normalizeUsage } = require('../lib/usage-normalize.js');
 const { pinTaskInput, validateTaskJob } = require('../core/task-input.js');
-const { REVIEW_SOURCES, REVIEW_TIERS, REVIEW_VERDICTS } = require('../core/track-record.js');
+const {
+  addReview,
+  amendReview,
+  listReviews,
+  REVIEW_TIERS,
+  REVIEW_VERDICTS,
+} = require('./db-reviews.js');
+const {
+  recordPathOutcome,
+  getPathOutcomes,
+  getVerifyFailures,
+  PATH_OUTCOMES,
+  PATH_OUTCOME_RETENTION_MS,
+  PATH_OUTCOME_WINDOW_MS,
+} = require('./db-outcomes.js');
+const {
+  recordUsage,
+  getUsageByTask,
+  getUsageByProvider,
+  getTotalUsage,
+} = require('./db-usage.js');
 const {
   getRateLimits,
   acquireRateLimitLeaseWithinTx,
@@ -1872,214 +1891,6 @@ function cleanupStaleWorkers(db, maxAgeMinutes = 60) {
     db.prepare('DELETE FROM workers WHERE id = ?').run(w.id);
   }
   return { removed: stale.length, ids: stale.map(w => w.id) };
-}
-
-// --- Usage recording ---
-
-function recordUsage(db, { taskId, provider, model, inputTokens, outputTokens, cacheTokens, cost }) {
-  db.prepare(`
-    INSERT INTO usage_records (task_id, provider, model, input_tokens, output_tokens, cache_tokens, cost, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(taskId, provider || null, model || null, inputTokens || 0, outputTokens || 0, cacheTokens || 0, cost || 0, nowIso());
-}
-
-function getUsageByTask(db, taskId) {
-  return db.prepare('SELECT * FROM usage_records WHERE task_id = ? ORDER BY created_at DESC').all(taskId);
-}
-
-const PATH_OUTCOMES = Object.freeze(['ok', 'timeout', 'error', 'verify_failed', 'lost']);
-
-/** Rows older than this are pruned on every insert (cheap DELETE). */
-const PATH_OUTCOME_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-
-/** Default health window: the last hour of attempts for every path. */
-const PATH_OUTCOME_WINDOW_MS = 60 * 60 * 1000;
-
-/**
- * Record one execution attempt's outcome for the quota path it ran on.
- * Prunes rows older than 7 days on insert.
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ path: string, model?: string|null, taskId?: string|number|null, outcome: string }} detail
- */
-function recordPathOutcome(db, { path, model = null, taskId = null, outcome }) {
-  if (typeof path !== 'string' || !path) throw new Error('recordPathOutcome requires a path');
-  if (!PATH_OUTCOMES.includes(outcome)) throw new Error(`recordPathOutcome: unknown outcome ${outcome}`);
-  const cutoff = new Date(Date.now() - PATH_OUTCOME_RETENTION_MS).toISOString();
-  db.prepare('DELETE FROM path_outcomes WHERE created_at < ?').run(cutoff);
-  db.prepare(
-    'INSERT INTO path_outcomes (path, model, task_id, outcome, created_at) VALUES (?, ?, ?, ?, ?)',
-  ).run(path, model ?? null, taskId == null ? null : String(taskId), outcome, nowIso());
-}
-
-/**
- * Read the window's outcome rows for all paths, oldest first, for
- * src/core/path-health.js.
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ windowMs?: number, now?: number }} [opts]
- * @returns {Array<{ path: string, outcome: string, created_at: string }>}
- */
-function getPathOutcomes(db, { windowMs = PATH_OUTCOME_WINDOW_MS, now = Date.now() } = {}) {
-  const cutoff = new Date(now - windowMs).toISOString();
-  return db.prepare(
-    'SELECT path, outcome, created_at FROM path_outcomes WHERE created_at >= ? ORDER BY created_at ASC, id ASC',
-  ).all(cutoff);
-}
-
-/**
- * Record one outcome review.
- *
- * The enums are validated here, not by the caller: a row with an unknown
- * verdict would silently disappear from every track record, and a row with an
- * unknown tier would never be counted at all.
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ model: string, tier: string, verdict: string, taskId?: string|number|null, note?: string|null, reviewer?: string|null, source?: string }} review
- * @returns {{ id: number, task_id: string|null, model: string, tier: string, verdict: string, note: string|null, reviewer: string|null, source: string, created_at: string }}
- */
-function addReview(db, { model, tier, verdict, taskId = null, note = null, reviewer = null, source = 'review' }) {
-  if (typeof model !== 'string' || !model.trim()) throw new Error('addReview requires a model');
-  if (!REVIEW_TIERS.includes(tier)) {
-    throw new Error(`addReview: unknown tier ${String(tier)} (expected ${REVIEW_TIERS.join('|')})`);
-  }
-  if (!REVIEW_VERDICTS.includes(verdict)) {
-    throw new Error(`addReview: unknown verdict ${String(verdict)} (expected ${REVIEW_VERDICTS.join('|')})`);
-  }
-  if (!REVIEW_SOURCES.includes(source)) {
-    throw new Error(`addReview: unknown source ${String(source)} (expected ${REVIEW_SOURCES.join('|')})`);
-  }
-  const createdAt = nowIso();
-  const inserted = db.prepare(`
-    INSERT INTO reviews (task_id, model, tier, verdict, note, reviewer, source, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    taskId == null || taskId === '' ? null : String(taskId),
-    model.trim(),
-    tier,
-    verdict,
-    note == null || note === '' ? null : String(note),
-    reviewer == null || reviewer === '' ? null : String(reviewer),
-    source,
-    createdAt,
-  );
-  return db.prepare('SELECT * FROM reviews WHERE id = ?').get(inserted.lastInsertRowid);
-}
-
-/**
- * Correct a recorded review.
- *
- * Only `verdict`, `tier` and `note` can change: the model, task and reviewer
- * are the record of what the work was and who judged it, so they are frozen.
- * Enum validation mirrors `addReview` (the same arrays, the same messages): a
- * row with an unknown verdict or tier would silently disappear from every
- * track record.
- *
- * The amendment is traced by stamping `amended_at`: the queue's `task_events`
- * log requires a non-null `task_id` with a foreign key to `tasks`, so it
- * cannot trace the task-less reviews `review add` allows (and would fail for a
- * review whose stored `task_id` is not a real task row). A nullable column is
- * simpler and traces every review uniformly.
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {number|string} id
- * @param {{ verdict?: string, tier?: string, note?: string|null }} changes
- *   At least one of the three must be present; `note` may be an empty string or
- *   null to clear it.
- * @returns {{ id: number, task_id: string|null, model: string, tier: string, verdict: string, note: string|null, reviewer: string|null, source: string, created_at: string, amended_at: string|null }}
- */
-function amendReview(db, id, { verdict, tier, note }) {
-  const review = db.prepare('SELECT * FROM reviews WHERE id = ?').get(id);
-  if (!review) throw new Error(`amendReview: unknown review id ${id}`);
-  const sets = [];
-  const params = [];
-  if (verdict != null) {
-    if (!REVIEW_VERDICTS.includes(verdict)) {
-      throw new Error(`amendReview: unknown verdict ${String(verdict)} (expected ${REVIEW_VERDICTS.join('|')})`);
-    }
-    sets.push('verdict = ?');
-    params.push(verdict);
-  }
-  if (tier != null) {
-    if (!REVIEW_TIERS.includes(tier)) {
-      throw new Error(`amendReview: unknown tier ${String(tier)} (expected ${REVIEW_TIERS.join('|')})`);
-    }
-    sets.push('tier = ?');
-    params.push(tier);
-  }
-  if (note !== undefined) {
-    sets.push('note = ?');
-    params.push(note == null || note === '' ? null : String(note));
-  }
-  if (!sets.length) throw new Error('amendReview: nothing to change');
-  sets.push('amended_at = ?');
-  params.push(nowIso());
-  db.prepare(`UPDATE reviews SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
-  return db.prepare('SELECT * FROM reviews WHERE id = ?').get(id);
-}
-
-/**
- * Review rows, newest first, optionally for one model, one task, and/or since
- * a time.
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ model?: string|null, taskId?: string|null, since?: string|number|Date|null }} [opts]
- * @returns {Array<{ id: number, task_id: string|null, model: string, tier: string, verdict: string, note: string|null, reviewer: string|null, source: string, created_at: string }>}
- */
-function listReviews(db, { model = null, taskId = null, since = null } = {}) {
-  const clauses = [];
-  const params = [];
-  if (typeof model === 'string' && model) {
-    clauses.push('model = ?');
-    params.push(model);
-  }
-  if (typeof taskId === 'string' && taskId) {
-    clauses.push('task_id = ?');
-    params.push(taskId);
-  }
-  if (since != null && since !== '') {
-    const iso = since instanceof Date ? since.toISOString() : String(since);
-    clauses.push('created_at >= ?');
-    params.push(iso);
-  }
-  const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
-  return db.prepare(`SELECT * FROM reviews${where} ORDER BY created_at DESC, id DESC`).all(...params);
-}
-
-/**
- * Every `verify_failed` outcome, oldest first, for the track-record fold.
- *
- * Unlike the one-hour health window, a track record is history: the rows are
- * bounded by the 7-day retention prune, not by a read window.
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @returns {Array<{ model: string|null, task_id: string|null, outcome: string, created_at: string }>}
- */
-function getVerifyFailures(db) {
-  return db.prepare(
-    "SELECT model, task_id, outcome, created_at FROM path_outcomes WHERE outcome = 'verify_failed' ORDER BY created_at ASC, id ASC",
-  ).all();
-}
-
-function getUsageByProvider(db, provider, days = 7) {
-  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-  return db.prepare(
-    `SELECT provider, model, SUM(input_tokens) as total_input,
-            SUM(output_tokens) as total_output,
-            SUM(cost) as total_cost
-     FROM usage_records WHERE provider = ? AND created_at >= ?
-     GROUP BY provider, model`,
-  ).all(provider, cutoff);
-}
-
-function getTotalUsage(db, days = 7) {
-  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-  return db.prepare(
-    `SELECT SUM(cost) as total_cost,
-            SUM(input_tokens) as total_input,
-            SUM(output_tokens) as total_output
-     FROM usage_records WHERE created_at >= ?`,
-  ).get(cutoff);
 }
 
 module.exports = {

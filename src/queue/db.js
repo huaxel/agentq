@@ -6,7 +6,10 @@
  * Uses node:sqlite (DatabaseSync, available in Node >=22.5.0).
  *
  * Facade over the cohesive module split:
- *   db-tasks.js     — schema, connection, task lifecycle, usage, exports
+ *   db-tasks.js     — schema, connection, task lifecycle, exports
+ *   db-reviews.js   — outcome reviews and their enum validation
+ *   db-outcomes.js  — per-attempt path outcomes for health and track records
+ *   db-usage.js     — usage rows and provider/total rollups
  *   db-workers.js   — worker registration, heartbeats, rate-limit leases
  *   db-migration.js — one-shot agentq.log import and Jules sessions
  */
@@ -61,22 +64,28 @@ const {
   exportTasksAsJsonl,
   exportTasksAsCsv,
   cleanupStaleWorkers,
-  recordUsage,
-  getUsageByTask,
-  getUsageByProvider,
-  getTotalUsage,
-  recordPathOutcome,
-  getPathOutcomes,
-  getVerifyFailures,
+} = require('./db-tasks.js');
+const {
   addReview,
   amendReview,
   listReviews,
   REVIEW_TIERS,
   REVIEW_VERDICTS,
+} = require('./db-reviews.js');
+const {
+  recordPathOutcome,
+  getPathOutcomes,
+  getVerifyFailures,
   PATH_OUTCOMES,
   PATH_OUTCOME_RETENTION_MS,
   PATH_OUTCOME_WINDOW_MS,
-} = require('./db-tasks.js');
+} = require('./db-outcomes.js');
+const {
+  recordUsage,
+  getUsageByTask,
+  getUsageByProvider,
+  getTotalUsage,
+} = require('./db-usage.js');
 const {
   registerWorker,
   listWorkers,

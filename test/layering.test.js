@@ -24,6 +24,11 @@
  * Relative requires must be static string literals. A dynamic relative
  * require cannot be checked, so it is only allowed in the files listed in
  * DYNAMIC_REQUIRES with a reason.
+ *
+ * Inside the queue layer, `db.js` and its `db-*.js` siblings are discovered by
+ * name from the scan and must form an acyclic require graph. Ranks are not
+ * fixed here: a module may require any peer as long as the graph stays acyclic,
+ * so only a genuine cycle fails.
  */
 
 const assert = require('node:assert/strict');
@@ -145,6 +150,39 @@ function requiresOf({ abs, rel: name }) {
 
 const allRequires = files.flatMap(requiresOf);
 
+/**
+ * The queue's SQLite modules: `db.js` and its `db-*.js` siblings, discovered by
+ * name from the scan so a new module joins the graph without being listed.
+ */
+const isQueueDbModule = (name) => /^src\/queue\/db(-[^/]*)?\.js$/.test(name);
+
+/**
+ * The scanned file a relative specifier names, whether or not it carries the
+ * `.js` extension, and through a directory index the way node resolves it.
+ */
+function resolveTarget(fromRel, specifier) {
+  const base = rel(path.resolve(path.dirname(path.join(ROOT, fromRel)), specifier));
+  for (const candidate of [base, `${base}.js`, `${base}/index.js`]) {
+    if (files.some((file) => file.rel === candidate)) return candidate;
+  }
+  return base;
+}
+
+/**
+ * The queue db modules and the literal relative requires between them, as
+ * from -> to edges. Only static literals are visible, and the guard above
+ * admits no dynamic require in src/ or bin/ beyond DYNAMIC_REQUIRES, so no
+ * edge can hide from this graph.
+ */
+const queueDbGraph = new Map(
+  files.map((file) => file.rel).filter(isQueueDbModule).map((name) => [name, []]),
+);
+for (const entry of allRequires) {
+  if (entry.dynamic || !entry.specifier.startsWith('.') || !queueDbGraph.has(entry.file)) continue;
+  const target = resolveTarget(entry.file, entry.specifier);
+  if (queueDbGraph.has(target)) queueDbGraph.get(entry.file).push(target);
+}
+
 test('the layered source tree exists and is scanned', () => {
   const layers = ['src/core', 'src/lib', 'src/queue', 'src/runners', 'src/interfaces/cli', 'src/interfaces/http', 'src/interfaces/mcp', 'src/roi-tracker', 'src/knowledge', 'bin'];
   for (const layer of layers) {
@@ -230,4 +268,39 @@ test('the interface layer never requires another interface', () => {
     }
   }
   assert.deepEqual(violations, []);
+});
+
+test('the queue db module graph is acyclic', () => {
+  const cycles = [];
+  const state = new Map();
+  const visit = (file, trail) => {
+    if (state.get(file) === 'done') return;
+    if (state.get(file) === 'visiting') {
+      cycles.push([...trail.slice(trail.indexOf(file)), file].join(' -> '));
+      return;
+    }
+    state.set(file, 'visiting');
+    for (const next of queueDbGraph.get(file)) visit(next, [...trail, file]);
+    state.set(file, 'done');
+  };
+  for (const file of queueDbGraph.keys()) visit(file, []);
+  assert.deepEqual(cycles, [], 'break the require cycle by moving code down a queue db module');
+
+  // Non-vacuous: the scan discovers the facade, its literal requires reach the
+  // task store, and the graph really has leaves.
+  const reached = new Set();
+  const reach = (file) => {
+    for (const next of queueDbGraph.get(file) || []) {
+      if (reached.has(next)) continue;
+      reached.add(next);
+      reach(next);
+    }
+  };
+  assert.ok(queueDbGraph.has('src/queue/db.js'), 'the scan must discover src/queue/db.js');
+  reach('src/queue/db.js');
+  assert.ok(reached.has('src/queue/db-tasks.js'), 'db.js must reach db-tasks.js through literal requires');
+  assert.ok(
+    [...queueDbGraph.values()].some((targets) => targets.length === 0),
+    'the graph must include a leaf module with no queue db require',
+  );
 });
