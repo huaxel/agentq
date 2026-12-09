@@ -286,6 +286,13 @@ function runAsync(command, args, {
   });
 }
 
+// A managed worktree slot is `job-<task id>`. Task ids are UUIDs today, and
+// the numeric ids of the pre-SQLite queue survive on imported rows, so both
+// spellings name a slot a sibling job can own. Only those two shapes are
+// slots: scratch directories the executor creates match neither and stay
+// allowed.
+const MANAGED_SLOT_NAME = /^job-(?:\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+
 // The executor's stdout is dominated by the pi session echoing the (untrusted)
 // issue body, so it is never parsed for metadata (that is what the
 // AGENTQ_RESULT file is for). A worktree reported in that file is still
@@ -322,10 +329,11 @@ function trustedWorktreeLabel(label, runCwd, workArea, jobId) {
     // Sibling managed worktrees (worktrees/job-<id>, any depth) are the
     // structured, GUESSABLE targets inside the shared work area that prune
     // can act on (registered worktrees of the repo). Reject them entirely
-    // unless id is this job's own; other work-area paths stay allowed
-    // (executor-created scratch, not registered worktrees).
+    // unless id is this job's own, for either id spelling. Other work-area
+    // paths stay allowed (executor-created scratch, not registered
+    // worktrees).
     const rel = path.relative(canonical(workArea), p).split(path.sep);
-    if (rel[0] === 'worktrees' && /^job-\d+$/.test(rel[1])
+    if (rel[0] === 'worktrees' && MANAGED_SLOT_NAME.test(rel[1])
       && jobId != null && rel[1] !== `job-${jobId}`) return null;
     return label;
   }

@@ -82,6 +82,61 @@ test('relative labels and missing-then-dot-dot paths fail closed', t => {
   assert.equal(canonicalizePath(`${area}/missing/../scratch`), null);
 });
 
+const OWN_UUID = '0f5a3c1e-8b2d-4c47-9d61-2a7e4b9c0d13';
+const SIBLING_UUID = '7c9d41b6-2e83-4a5f-8c1b-6d0e3f9a2b47';
+
+test('managed slot ownership applies to both id spellings the queue has used', t => {
+  const { root, area, alias } = fixture(t);
+  const runCwd = path.join(root, 'repo');
+  const ownSlot = path.join(area, 'worktrees', `job-${OWN_UUID}`);
+  const siblingSlot = path.join(area, 'worktrees', `job-${SIBLING_UUID}`);
+  const ownNumericSlot = path.join(area, 'worktrees', 'job-3');
+  const siblingNumericSlot = path.join(area, 'worktrees', 'job-7');
+  for (const slot of [ownSlot, siblingSlot, ownNumericSlot, siblingNumericSlot]) {
+    fs.mkdirSync(slot, { recursive: true });
+  }
+
+  // UUID ids, what the queue issues today: the own slot is trusted, a sibling
+  // slot is not.
+  assert.equal(trustedWorktreeLabel(ownSlot, runCwd, area, OWN_UUID), ownSlot);
+  assert.equal(trustedWorktreeLabel(siblingSlot, runCwd, area, OWN_UUID), null);
+  // Numeric ids, kept by imported legacy rows: the same rule applies.
+  assert.equal(trustedWorktreeLabel(ownNumericSlot, runCwd, area, 3), ownNumericSlot);
+  assert.equal(trustedWorktreeLabel(siblingNumericSlot, runCwd, area, 3), null);
+  // The slot name decides, not the spelling of the running job's id.
+  assert.equal(trustedWorktreeLabel(siblingSlot, runCwd, area, 3), null);
+  assert.equal(trustedWorktreeLabel(siblingNumericSlot, runCwd, area, OWN_UUID), null);
+  // A differently-cased UUID is still the same slot shape.
+  assert.equal(trustedWorktreeLabel(path.join(area, 'worktrees', `job-${SIBLING_UUID.toUpperCase()}`),
+    runCwd, area, OWN_UUID), null);
+  // Any depth inside a slot is still that slot: trusted for the own one,
+  // refused for a sibling's.
+  const ownDescendant = path.join(ownSlot, 'missing');
+  assert.equal(trustedWorktreeLabel(ownDescendant, runCwd, area, OWN_UUID), ownDescendant);
+  assert.equal(trustedWorktreeLabel(path.join(siblingSlot, 'missing', 'deep'), runCwd, area, OWN_UUID), null);
+  // Canonicalization still runs first: the same answers through a symlinked
+  // spelling of the work area.
+  const aliasOwnSlot = path.join(alias, 'worktrees', `job-${OWN_UUID}`);
+  assert.equal(trustedWorktreeLabel(aliasOwnSlot, runCwd, area, OWN_UUID), aliasOwnSlot);
+  assert.equal(trustedWorktreeLabel(path.join(alias, 'worktrees', `job-${SIBLING_UUID}`),
+    runCwd, area, OWN_UUID), null);
+});
+
+test('work-area scratch that is not a managed slot stays allowed', t => {
+  const { root, area } = fixture(t);
+  const runCwd = path.join(root, 'repo');
+  const scratchDir = path.join(area, 'scratch-304');
+  const worktreesScratch = path.join(area, 'worktrees', 'scratch');
+  const logLabel = path.join(area, 'logs', 'agentq-job-3.log');
+  fs.mkdirSync(scratchDir);
+  fs.mkdirSync(worktreesScratch, { recursive: true });
+  fs.mkdirSync(path.dirname(logLabel), { recursive: true });
+  fs.writeFileSync(logLabel, '');
+  for (const label of [scratchDir, worktreesScratch, logLabel]) {
+    assert.equal(trustedWorktreeLabel(label, runCwd, area, OWN_UUID), label, label);
+  }
+});
+
 /** Insert a finished github_issue task with a stored completion result. */
 function seedFinishedTask(dbPath, { repo, issue, worktree, branch }) {
   const db = dbModule.openDb(dbPath);
