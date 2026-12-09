@@ -9,6 +9,9 @@
  * While it does NOT contain token counts or dollar costs, the model names
  * and timestamps provide useful insight into Cursor usage volume.
  *
+ * The database is read with Node's built-in `node:sqlite`, opened read-only,
+ * so neither a native module nor an external `sqlite3` binary is required.
+ *
  * Integration with collect-machine.js:
  *   This scanner is called from collect-machine.js and produces
  *   providerUsageRecords matching the pi-session-scanner format.
@@ -29,19 +32,33 @@ const path = require('path');
 const CURSOR_DB_PATH = path.join(os.homedir(), '.cursor', 'ai-tracking', 'ai-code-tracking.db');
 
 /**
- * Try to load the better-sqlite3 module, falling back to a child_process
- * sqlite33 approach if the native module isn't available in this context.
+ * Edits grouped by UTC day, source and model.
+ *
+ * Static SQL: no caller-supplied value is interpolated, and the `since` cutoff
+ * is applied in JS, so the statement takes no bindings.
  */
-let betterSqlite3 = null;
-try {
-  betterSqlite3 = require('better-sqlite3');
-} catch {
-  // Will use fallback via child_process
-}
+const GROUPED_EDITS_SQL = `
+  SELECT
+    date(timestamp / 1000, 'unixepoch') as date,
+    source,
+    model,
+    COUNT(*) as edits,
+    COUNT(DISTINCT conversationId) as conversations,
+    MIN(timestamp) as firstTs,
+    MAX(timestamp) as lastTs
+  FROM ai_code_hashes
+  WHERE model IS NOT NULL AND model != ''
+  GROUP BY date, source, model
+  ORDER BY date DESC, model
+`;
 
 /**
- * Query the Cursor AI tracking DB using the better-sqlite3 module.
+ * Query the Cursor AI tracking DB through Node's built-in SQLite module.
  * Returns rows from ai_code_hashes grouped by date and model.
+ *
+ * The database is opened read-only and every connection is closed before
+ * returning. Cursor keeps this file open itself, so a write lock is neither
+ * attempted nor needed.
  *
  * @param {string} dbPath - Path to the SQLite database
  * @param {string} [since] - ISO date (YYYY-MM-DD or YYYYMMDD), inclusive
@@ -50,70 +67,22 @@ try {
 function queryDb(dbPath, since) {
   const sinceStr = since ? String(since).replace(/-/g, '') : null;
 
-  if (betterSqlite3) {
-    try {
-      const db = betterSqlite3(dbPath, { readonly: true });
-      try {
-        // Convert epoch ms timestamps to date strings for grouping
-        const rows = db.prepare(`
-          SELECT
-            date(timestamp / 1000, 'unixepoch') as date,
-            source,
-            model,
-            COUNT(*) as edits,
-            COUNT(DISTINCT conversationId) as conversations,
-            MIN(timestamp) as firstTs,
-            MAX(timestamp) as lastTs
-          FROM ai_code_hashes
-          WHERE model IS NOT NULL AND model != ''
-          GROUP BY date, source, model
-          ORDER BY date DESC, model
-        `).all();
-
-        if (sinceStr) {
-          return rows.filter(r => r.date && r.date.replace(/-/g, '') >= sinceStr);
-        }
-        return rows;
-      } finally {
-        db.close();
-      }
-    } catch (e) {
-      console.error(`  cursor-scanner: better-sqlite3 query failed: ${e.message}`);
-      return [];
-    }
-  }
-
-  // Fallback: use sqlite3 CLI if better-sqlite3 isn't available
+  let rows;
   try {
-    const { execFileSync } = require('child_process');
-    const sql = `
-      SELECT
-        date(timestamp / 1000, 'unixepoch') as date,
-        source,
-        model,
-        COUNT(*) as edits,
-        COUNT(DISTINCT conversationId) as conversations,
-        MIN(timestamp) as firstTs,
-        MAX(timestamp) as lastTs
-      FROM ai_code_hashes
-      WHERE model IS NOT NULL AND model != ''
-      GROUP BY date, source, model
-      ORDER BY date DESC, model;
-    `;
-    const output = execFileSync('sqlite3', ['-json', dbPath, sql], {
-      encoding: 'utf8',
-      timeout: 10000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const rows = JSON.parse(output);
-    if (sinceStr) {
-      return rows.filter(r => r.date && r.date.replace(/-/g, '') >= sinceStr);
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      rows = db.prepare(GROUPED_EDITS_SQL).all();
+    } finally {
+      db.close();
     }
-    return rows;
   } catch (e) {
-    console.error(`  cursor-scanner: sqlite3 CLI fallback failed: ${e.message}`);
+    console.error(`  cursor-scanner: node:sqlite query failed: ${e.message}`);
     return [];
   }
+
+  if (!sinceStr) return rows;
+  return rows.filter(r => r.date && r.date.replace(/-/g, '') >= sinceStr);
 }
 
 /**

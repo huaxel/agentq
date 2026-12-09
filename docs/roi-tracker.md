@@ -95,6 +95,7 @@ is a lower bound.
 | pi session JSONL | message-level provider, model, tokens, embedded cost | authoritative for pi usage |
 | tokscale | cross-client provider/model usage | recommended collector |
 | ccusage | dated model/agent usage | legacy/fallback collector; overlaps pi |
+| Cursor AI tracking DB | per-model edit counts | `~/.cursor/ai-tracking/ai-code-tracking.db`, read only; no tokens or cost |
 | codexbar and provider APIs | quota windows | coverage varies by provider |
 | OpenRouter/OpenCode | list pricing | fetched live, cached locally |
 | `$AGENTQ_HOME/data/benchmark-inputs.json` | quality and price registry | private user-maintained input |
@@ -111,6 +112,14 @@ The pipeline avoids known overlaps:
 
 See [data-pipeline.md](data-pipeline.md) for source caveats and attribution
 rationale.
+
+The Cursor scanner reads `~/.cursor/ai-tracking/ai-code-tracking.db` read-only
+through Node's built-in `node:sqlite` module, so it needs no `sqlite3` binary, no
+native `better-sqlite3` build and no write access to Cursor's file. It only asks
+for edit counts grouped by day, source and model, and skips rows whose model is
+missing or empty. That table holds no token counts, so records carry zero cost
+unless `modelPriceAliases` resolves the model to a pricing key; even then the
+dollars are estimates from an assumed tokens-per-edit, not billing.
 
 ## Path coverage
 
