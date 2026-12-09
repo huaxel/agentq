@@ -1234,6 +1234,7 @@ function normalizeTask(task) {
     model: task.model || null,
     provider: task.provider || null,
     routing_policy: task.routing_policy || null,
+    execution_policy: executionPolicyOf(task),
     base_branch: task.base_branch || 'main',
     executor: task.executor || null,
     trusted: task.trust_level === 'trusted_agent' ? 1 : 0,

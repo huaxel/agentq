@@ -546,6 +546,233 @@ ${emitResult(root, resultPayload({ branch: 'agentq/job-101' }))}
   }
 });
 
+// --- Commit policy over the remote path ---
+//
+// The orchestrator stores the policy in the task row and returns it on claim;
+// the worker must project it into the job the runner hands the executor.
+// Every case below claims over real HTTP and reads the executor's environment
+// (AGENTQ_COMMIT_MODE and the GIT_* identity), so a policy dropped anywhere on
+// that path is visible here.
+
+// The executor inherits this process's environment, so it must never dump it
+// wholesale: only the variables in the commit-policy contract are recorded.
+const RECORDED_ENV_KEYS = ['AGENTQ_COMMIT_MODE', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL'];
+
+// Writes exactly the allowlisted variables; unset ones stay absent rather than empty.
+const RECORD_ENV_SCRIPT = `'use strict';
+const fs = require('node:fs');
+
+const [out, ...keys] = process.argv.slice(2);
+const recorded = {};
+for (const key of keys) {
+  if (Object.prototype.hasOwnProperty.call(process.env, key)) recorded[key] = process.env[key];
+}
+fs.writeFileSync(out, JSON.stringify(recorded, null, 2) + '\\n');
+`;
+
+/** Parse the allowlisted environment a fake executor recorded to disk. */
+function readEnvFile(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+/** A fake executor that records the allowlisted policy environment and reports success. */
+function envRecordingExecutor(root, envPath, name) {
+  const recorder = path.join(root, `${name}.record-env.js`);
+  fs.writeFileSync(recorder, RECORD_ENV_SCRIPT);
+  return makeExecutor(root, `#!/usr/bin/env bash
+set -euo pipefail
+node ${JSON.stringify(recorder)} ${JSON.stringify(envPath)} ${RECORDED_ENV_KEYS.join(' ')}
+${emitResult(root, resultPayload())}
+`, name);
+}
+
+test('run-next --source orchestrator hands an explicit no-commit policy and author to the executor', async () => {
+  const { server, db, port, root } = await makeTestServer();
+  try {
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    const create = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: {
+        kind: 'github_issue',
+        repo,
+        issue_num: 21,
+        base_branch: 'main',
+        model: 'test-model',
+        trust_level: 'trusted_agent',
+        prompt: 'test issue',
+        execution_policy: { commit: 'none', author: { name: 'Task Author', email: 'task@example.test' } },
+      },
+    });
+    assert.equal(create.status, 201);
+    const taskId = create.data.id;
+
+    // The stored row is the server contract the claim response carries.
+    const stored = await fetchJSON(`/api/tasks/${taskId}`, { port });
+    assert.ok(stored.data.execution_policy, 'the server stores the execution policy');
+    assert.deepEqual(JSON.parse(stored.data.execution_policy), {
+      commit: 'none', author: { name: 'Task Author', email: 'task@example.test' },
+    });
+
+    const envPath = path.join(root, 'executor-env.txt');
+    const result = await runAgentq([
+      '--source', 'orchestrator',
+      '--orchestrator-url', `http://127.0.0.1:${port}`,
+      '--worker-id', 'policy-worker-none',
+      'run-next',
+      '--executor', envRecordingExecutor(root, envPath, 'policy-executor.sh'),
+      '--json',
+    ]);
+
+    assert.equal(result.exitCode, 0, `agentq exited non-zero: ${JSON.stringify(result)}`);
+    assert.equal(JSON.parse(result.stdout).status, 'succeeded');
+    const env = readEnvFile(envPath);
+    assert.equal(env.AGENTQ_COMMIT_MODE, 'none');
+    assert.equal(env.GIT_AUTHOR_NAME, 'Task Author');
+    assert.equal(env.GIT_AUTHOR_EMAIL, 'task@example.test');
+  } finally {
+    await closeServer({ server, db });
+  }
+});
+
+test('run-next --source orchestrator applies the spec-task default no-commit policy', async () => {
+  const { server, db, port, root } = await makeTestServer();
+  try {
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    const spec = path.join(root, 'spec.md');
+    fs.writeFileSync(spec, '# Spec title\n\nspec body\n');
+
+    // A remote spec enqueue computes the same kind default as a local one.
+    const enqueue = await runAgentq([
+      '--source', 'orchestrator',
+      '--orchestrator-url', `http://127.0.0.1:${port}`,
+      '--worker-id', 'policy-worker-spec-enqueue',
+      'enqueue',
+      '--repo', repo,
+      '--spec', spec,
+      '--model', 'test-model',
+      '--trusted',
+      '--json',
+    ]);
+    assert.equal(enqueue.exitCode, 0, `agentq exited non-zero: ${JSON.stringify(enqueue)}`);
+    const { id: taskId } = JSON.parse(enqueue.stdout);
+    const stored = await fetchJSON(`/api/tasks/${taskId}`, { port });
+    assert.equal(stored.data.kind, 'spec');
+    assert.ok(stored.data.execution_policy, 'the spec enqueue stores its default policy');
+    assert.deepEqual(JSON.parse(stored.data.execution_policy), { commit: 'none', author: null });
+
+    const envPath = path.join(root, 'executor-env.txt');
+    const result = await runAgentq([
+      '--kind', 'spec',
+      '--source', 'orchestrator',
+      '--orchestrator-url', `http://127.0.0.1:${port}`,
+      '--worker-id', 'policy-worker-spec',
+      'run-next',
+      '--executor', envRecordingExecutor(root, envPath, 'policy-spec-executor.sh'),
+      '--json',
+    ]);
+
+    assert.equal(result.exitCode, 0, `agentq exited non-zero: ${JSON.stringify(result)}`);
+    assert.equal(JSON.parse(result.stdout).status, 'succeeded');
+    assert.equal(readEnvFile(envPath).AGENTQ_COMMIT_MODE, 'none');
+  } finally {
+    await closeServer({ server, db });
+  }
+});
+
+test('run-next --source orchestrator keeps an explicit commit override on a spec enqueue', async () => {
+  const { server, db, port, root } = await makeTestServer();
+  try {
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    const spec = path.join(root, 'spec.md');
+    fs.writeFileSync(spec, '# Spec title\n\nspec body\n');
+
+    const enqueue = await runAgentq([
+      '--source', 'orchestrator',
+      '--orchestrator-url', `http://127.0.0.1:${port}`,
+      '--worker-id', 'policy-worker-spec-override-enqueue',
+      'enqueue',
+      '--repo', repo,
+      '--spec', spec,
+      '--commit',
+      '--commit-author', 'Spec Author <spec@example.test>',
+      '--model', 'test-model',
+      '--trusted',
+      '--json',
+    ]);
+    assert.equal(enqueue.exitCode, 0, `agentq exited non-zero: ${JSON.stringify(enqueue)}`);
+    const { id: taskId } = JSON.parse(enqueue.stdout);
+    const stored = await fetchJSON(`/api/tasks/${taskId}`, { port });
+    assert.deepEqual(JSON.parse(stored.data.execution_policy), {
+      commit: 'agent', author: { name: 'Spec Author', email: 'spec@example.test' },
+    });
+
+    const envPath = path.join(root, 'executor-env.txt');
+    const result = await runAgentq([
+      '--kind', 'spec',
+      '--source', 'orchestrator',
+      '--orchestrator-url', `http://127.0.0.1:${port}`,
+      '--worker-id', 'policy-worker-spec-override',
+      'run-next',
+      '--executor', envRecordingExecutor(root, envPath, 'policy-override-executor.sh'),
+      '--json',
+    ]);
+
+    assert.equal(result.exitCode, 0, `agentq exited non-zero: ${JSON.stringify(result)}`);
+    assert.equal(JSON.parse(result.stdout).status, 'succeeded');
+    const env = readEnvFile(envPath);
+    assert.equal(env.AGENTQ_COMMIT_MODE, 'agent');
+    assert.equal(env.GIT_AUTHOR_EMAIL, 'spec@example.test');
+  } finally {
+    await closeServer({ server, db });
+  }
+});
+
+test('run-next --source orchestrator keeps agent commits for a task without a stored policy', async () => {
+  const { server, db, port, root } = await makeTestServer();
+  try {
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    // A legacy row: created before execution_policy existed, so it stores none.
+    const create = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: {
+        kind: 'github_issue',
+        repo,
+        issue_num: 22,
+        base_branch: 'main',
+        model: 'test-model',
+        trust_level: 'trusted_agent',
+        prompt: 'test issue',
+      },
+    });
+    assert.equal(create.status, 201);
+    const taskId = create.data.id;
+    const stored = await fetchJSON(`/api/tasks/${taskId}`, { port });
+    assert.equal(stored.data.execution_policy, null);
+
+    const envPath = path.join(root, 'executor-env.txt');
+    const result = await runAgentq([
+      '--source', 'orchestrator',
+      '--orchestrator-url', `http://127.0.0.1:${port}`,
+      '--worker-id', 'policy-worker-legacy',
+      'run-next',
+      '--executor', envRecordingExecutor(root, envPath, 'policy-legacy-executor.sh'),
+      '--json',
+    ]);
+
+    assert.equal(result.exitCode, 0, `agentq exited non-zero: ${JSON.stringify(result)}`);
+    assert.equal(JSON.parse(result.stdout).status, 'succeeded');
+    assert.equal(readEnvFile(envPath).AGENTQ_COMMIT_MODE, 'agent');
+  } finally {
+    await closeServer({ server, db });
+  }
+});
+
 test('server-side auto model resolution resolves at claim time', async () => {
   const { server, db, port, root } = await makeTestServer();
   try {
