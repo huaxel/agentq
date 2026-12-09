@@ -213,6 +213,13 @@ just ci
 make help
 ```
 
+`npm run typecheck` is two scoped gates, not a whole-tree TypeScript port.
+`tsc --noEmit` checks only the JavaScript files that opt in with `// @ts-check`
+(today `src/core/path-health.js`); `scripts/check-js-syntax.js` runs
+`node --check` over every `.js`, `.mjs` and `.cjs` file in `src/`, `bin/` and
+`scripts/`. Widening the type boundary means annotating one more leaf with
+`// @ts-check` and keeping it at zero diagnostics.
+
 The full CI gate runs on every push and pull request. Generated dashboards,
 CSVs, quota snapshots, SQLite databases, and queue logs are ignored.
 

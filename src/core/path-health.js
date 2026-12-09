@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 
 /**
@@ -18,7 +19,30 @@ const WINDOW_MS = 60 * 60 * 1000;
 const THRESHOLD = 3;
 const COOLDOWN_MS = 30 * 60 * 1000;
 
-const INFRA_FAILURES = new Set(['timeout', 'error', 'lost']);
+/**
+ * The infrastructure-failure outcomes. The array is the single source of
+ * truth: it is typed as the union, so a typo here is a type error, and the
+ * Set below can only ever contain these kinds, which keeps
+ * `isInfraFailure()` an honest narrowing predicate.
+ *
+ * @typedef {'timeout'|'error'|'lost'} InfraFailureKind
+ */
+
+/** @type {readonly InfraFailureKind[]} */
+const INFRA_FAILURE_KINDS = ['timeout', 'error', 'lost'];
+/** @type {ReadonlySet<string>} */
+const INFRA_FAILURES = new Set(INFRA_FAILURE_KINDS);
+
+/**
+ * Membership in INFRA_FAILURES, and the reason `kinds[row.outcome]` is
+ * well-typed: a `string` outcome narrows to the failure kinds only here.
+ *
+ * @param {string} outcome
+ * @returns {outcome is InfraFailureKind}
+ */
+function isInfraFailure(outcome) {
+  return INFRA_FAILURES.has(outcome);
+}
 
 /**
  * @param {unknown} value
@@ -81,7 +105,7 @@ function pathHealth(outcomes = [], { now = Date.now(), window = WINDOW_MS, thres
     if (!row || typeof row.path !== 'string' || !row.path) continue;
     const outcome = row.outcome;
     if (outcome === 'verify_failed') continue;
-    if (outcome !== 'ok' && !INFRA_FAILURES.has(outcome)) continue;
+    if (outcome !== 'ok' && !isInfraFailure(outcome)) continue;
     const at = parseTime(row.created_at);
     if (at === null || at < cutoff) continue;
     let list = byPath.get(row.path);
@@ -97,10 +121,11 @@ function pathHealth(outcomes = [], { now = Date.now(), window = WINDOW_MS, thres
   for (const [path, rows] of byPath) {
     rows.sort((a, b) => a.at - b.at);
     let consecutive = 0;
+    /** @type {Record<InfraFailureKind, number>} */
     const kinds = { timeout: 0, error: 0, lost: 0 };
     let lastFailureMs = null;
     for (const row of rows) {
-      if (INFRA_FAILURES.has(row.outcome)) {
+      if (isInfraFailure(row.outcome)) {
         consecutive += 1;
         kinds[row.outcome] += 1;
         lastFailureMs = row.at;
