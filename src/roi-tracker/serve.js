@@ -18,6 +18,14 @@
  *      headers). Non-localhost hosts require REFRESH_TOKEN by default; if
  *      none is set, /refresh is disabled (403) rather than accepting nothing.
  *
+ * Mutations are POST-only and refuse cross-site browser requests: an Origin
+ * must be exactly the origin of the Host the request arrived on (forwarded
+ * host/protocol headers are ignored, so a proxy must preserve the public Host
+ * and must never rewrite Origin), and Sec-Fetch-Site: cross-site is always
+ * denied. /refresh answers a non-POST with 405 before any other check;
+ * /benchmark additionally requires Content-Type: application/json, and
+ * /refresh is bodyless.
+ *
  * Usage:  node src/roi-tracker/serve.js   (or `npm run serve`, or via Docker)
  */
 const http = require('http');
@@ -63,6 +71,51 @@ function authorizeMutation(req, res, { isLocalhost, refreshToken }) {
     return false;
   }
   return true;
+}
+
+/**
+ * Media types accepted as a JSON body: application/json plus the structured
+ * syntax suffix forms (RFC 6839), parameters such as `; charset=utf-8`
+ * ignored.
+ */
+function isJsonMediaType(value) {
+  if (typeof value !== 'string') return false;
+  const mediaType = value.split(';')[0].trim().toLowerCase();
+  return mediaType === 'application/json' || /^application\/[a-z0-9.!#$&^_-]+\+json$/.test(mediaType);
+}
+
+/**
+ * True when a browser-driven request is allowed to mutate. The credential and
+ * bind rules in authorizeMutation() decide *who* may mutate; this decides
+ * whether the request came from a page on another site, and that must hold
+ * even when the request carries a valid token. Non-browser callers send
+ * neither Origin nor Sec-Fetch-Site and are left to the existing rules.
+ *
+ * The Origin is compared against the Host this request arrived on, and must be
+ * exactly `scheme://host[:port]`: an Origin that is present but empty, or one
+ * carrying userinfo, a path, a query or a fragment, cannot come from a browser
+ * and is refused rather than treated as "no Origin". Forwarded headers
+ * (X-Forwarded-Host/X-Forwarded-Proto) are deliberately ignored: a client
+ * controls them, so trusting them would let a cross-site page name its own
+ * origin as "same host". A reverse proxy in front of this process must
+ * therefore keep the public Host it received (`proxy_set_header Host $host`)
+ * and must never rewrite Origin — rewriting Origin is what makes this check
+ * meaningless.
+ */
+function browserMutationAllowed(req) {
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (typeof secFetchSite === 'string' && secFetchSite.trim().toLowerCase() === 'cross-site') return false;
+  const origin = req.headers.origin;
+  if (origin == null) return true;
+  if (typeof origin !== 'string' || origin.trim() === '') return false;
+  const host = req.headers.host;
+  if (typeof host !== 'string' || host.trim() === '') return false;
+  let parsed;
+  try { parsed = new URL(origin.trim()); } catch { return false; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return false;
+  return parsed.host.toLowerCase() === host.trim().toLowerCase();
 }
 
 const log = (...a) => console.error(new Date().toISOString(), ...a);
@@ -143,6 +196,13 @@ function createRequestHandler({ isLocalhost, refreshToken, rebuild, state, htmlP
         res.writeHead(405, { 'Content-Type': 'text/plain', Allow: 'POST' });
         return res.end('POST required to refresh');
       }
+      // Checked before the credential so a cross-site page is refused whether
+      // or not it holds a token; /refresh carries no body, so no media type is
+      // required of it.
+      if (!browserMutationAllowed(req)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        return res.end('cross-site browser requests cannot mutate the dashboard');
+      }
       if (refreshToken) {
         // A token is configured — enforce it regardless of isLocalhost. An
         // operator who bound HOST to 127.0.0.1 behind a reverse proxy (TLS
@@ -178,11 +238,22 @@ function createRequestHandler({ isLocalhost, refreshToken, rebuild, state, htmlP
       // Accept benchmark values for an unregistered model, append to
       // benchmark-inputs.json, then rebuild the dashboard. This is a
       // mutation just like /refresh, so it uses the same localhost/token gate.
+      if (!browserMutationAllowed(req)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        return res.end('cross-site browser requests cannot mutate the dashboard');
+      }
       if (!authorizeMutation(req, res, { isLocalhost, refreshToken })) return;
       const contentLength = Number(req.headers['content-length']);
       if (Number.isFinite(contentLength) && contentLength > MAX_BENCHMARK_BODY_BYTES) {
         res.writeHead(413, { 'Content-Type': 'text/plain' });
         return res.end('benchmark body too large');
+      }
+      // /benchmark is defined by its JSON payload: refuse an untyped body
+      // instead of parsing whatever arrives. This endpoint alone requires it;
+      // /refresh stays bodyless.
+      if (!isJsonMediaType(req.headers['content-type'])) {
+        res.writeHead(415, { 'Content-Type': 'text/plain' });
+        return res.end('benchmark requires Content-Type: application/json');
       }
       let body = '';
       let bodyBytes = 0;

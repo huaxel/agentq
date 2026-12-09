@@ -197,6 +197,211 @@ test('/refresh throttles rapid repeated requests', async () => {
   } finally { await closeServer(ctx); }
 });
 
+// --- /refresh: cross-site browser requests ---
+
+test('/refresh refuses a cross-site browser POST even on localhost', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/refresh', {
+      port: ctx.port,
+      method: 'POST',
+      headers: { Origin: 'https://attacker.example', 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(res.status, 403);
+    assert.deepEqual(ctx.calls, [], 'a cross-site POST must never trigger a rebuild');
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh refuses a mismatched Origin when Sec-Fetch-Site is absent', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/refresh', {
+      port: ctx.port,
+      method: 'POST',
+      headers: { Origin: 'https://attacker.example' },
+    });
+    assert.equal(res.status, 403);
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh refuses a cross-site request that carries a valid REFRESH_TOKEN', async () => {
+  const ctx = await makeTestServer({ isLocalhost: false, refreshToken: 'secret' });
+  try {
+    const res = await fetch('/refresh', {
+      port: ctx.port,
+      method: 'POST',
+      headers: { 'X-Refresh-Token': 'secret', 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(res.status, 403);
+    assert.deepEqual(ctx.calls, [], 'the origin gate must hold even for an authenticated caller');
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh allows a same-origin browser POST', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/refresh', {
+      port: ctx.port,
+      method: 'POST',
+      headers: { Origin: `http://127.0.0.1:${ctx.port}`, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(res.status, 303);
+    assert.deepEqual(ctx.calls, ['manual']);
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh rejects an Origin that only matches a spoofed forwarded host', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/refresh', {
+      port: ctx.port,
+      method: 'POST',
+      headers: {
+        Origin: 'http://attacker.example',
+        'X-Forwarded-Host': 'attacker.example',
+        'X-Forwarded-Proto': 'http',
+      },
+    });
+    assert.equal(res.status, 403, 'forwarded host/protocol headers must not vouch for an Origin');
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh rejects an opaque "null" Origin', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/refresh', { port: ctx.port, method: 'POST', headers: { Origin: 'null' } });
+    assert.equal(res.status, 403);
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh rejects an empty Origin header', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/refresh', { port: ctx.port, method: 'POST', headers: { Origin: '' } });
+    assert.equal(res.status, 403, 'a present but empty Origin is invalid, not "no Origin"');
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh rejects an Origin that is not a bare origin', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    for (const Origin of [
+      `http://127.0.0.1:${ctx.port}/path`,
+      `http://user:pw@127.0.0.1:${ctx.port}`,
+      `http://127.0.0.1:${ctx.port}/?a=1`,
+      `http://127.0.0.1:${ctx.port}/#frag`,
+    ]) {
+      const res = await fetch('/refresh', { port: ctx.port, method: 'POST', headers: { Origin } });
+      assert.equal(res.status, 403, `Origin ${JSON.stringify(Origin)} must be refused`);
+    }
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh answers a non-POST with 405 before the cross-site origin gate', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/refresh', {
+      port: ctx.port,
+      headers: { Origin: 'https://attacker.example', 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.allow, 'POST');
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/refresh keeps accepting non-browser callers that send no Origin', async () => {
+  const ctx = await makeTestServer({ isLocalhost: false, refreshToken: 'secret' });
+  try {
+    const res = await fetch('/refresh', { port: ctx.port, method: 'POST', headers: { 'X-Refresh-Token': 'secret' } });
+    assert.equal(res.status, 303);
+    assert.deepEqual(ctx.calls, ['manual']);
+  } finally { await closeServer(ctx); }
+});
+
+// --- /benchmark: cross-site and media type gates ---
+
+test('/benchmark refuses a cross-site browser POST', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/benchmark', {
+      port: ctx.port,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://attacker.example' },
+      body: JSON.stringify({ model: 'test/never-written', GPQA: 90 }),
+    });
+    assert.equal(res.status, 403);
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/benchmark rejects an empty or non-origin Origin header', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const body = JSON.stringify({ model: 'test/never-written', GPQA: 90 });
+    for (const Origin of ['', `http://127.0.0.1:${ctx.port}/path`]) {
+      const res = await fetch('/benchmark', {
+        port: ctx.port,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin, 'Content-Length': String(body.length) },
+        body,
+      });
+      assert.equal(res.status, 403, `Origin ${JSON.stringify(Origin)} must be refused`);
+    }
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/benchmark requires Content-Type: application/json', async () => {
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const body = JSON.stringify({ model: 'test/never-written', GPQA: 90 });
+    for (const headers of [{}, { 'Content-Type': 'application/x-www-form-urlencoded' }, { 'Content-Type': 'text/plain' }]) {
+      const res = await fetch('/benchmark', {
+        port: ctx.port,
+        method: 'POST',
+        headers: { ...headers, 'Content-Length': String(body.length) },
+        body,
+      });
+      assert.equal(res.status, 415, `expected 415 for ${JSON.stringify(headers)}`);
+    }
+    assert.deepEqual(ctx.calls, []);
+  } finally { await closeServer(ctx); }
+});
+
+test('/benchmark accepts a same-origin browser POST with a JSON body', async () => {
+  const home = tmpdir();
+  fs.mkdirSync(path.join(home, 'data'), { recursive: true });
+  const previous = process.env.AGENTQ_HOME;
+  process.env.AGENTQ_HOME = home;
+  const ctx = await makeTestServer({ isLocalhost: true });
+  try {
+    const res = await fetch('/benchmark', {
+      port: ctx.port,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: `http://127.0.0.1:${ctx.port}`,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({ model: 'test/same-origin', GPQA: 90 }),
+    });
+    assert.equal(res.status, 200, res.body);
+    const written = JSON.parse(fs.readFileSync(path.join(home, 'data', 'benchmark-inputs.json'), 'utf8'));
+    assert.deepEqual(written.models, [{ model: 'test/same-origin', gpqa: 90 }]);
+    assert.deepEqual(ctx.calls, ['benchmark-added']);
+  } finally {
+    await closeServer(ctx);
+    if (previous === undefined) delete process.env.AGENTQ_HOME;
+    else process.env.AGENTQ_HOME = previous;
+  }
+});
+
 // --- dashboard + 404 ---
 
 test('/ returns 503 before the dashboard has been rendered', async () => {

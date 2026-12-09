@@ -144,6 +144,31 @@ async function jsonObjectBody(req) {
   return body;
 }
 
+// Media types accepted as a JSON body: application/json plus the structured
+// syntax suffix forms (RFC 6839), parameters such as `; charset=utf-8`
+// ignored.
+function isJsonMediaType(value) {
+  if (typeof value !== 'string') return false;
+  const mediaType = value.split(';')[0].trim().toLowerCase();
+  return mediaType === 'application/json' || /^application\/[a-z0-9.!#$&^_-]+\+json$/.test(mediaType);
+}
+
+// True only when the request declares a body. A bodyless POST (worker
+// heartbeat, dashboard prune, `curl -X POST .../:id/approve`) sends neither
+// Content-Length nor Transfer-Encoding, so requiring a media type there would
+// break documented callers without protecting anything.
+function declaresBody(req) {
+  const contentLength = req.headers['content-length'];
+  if (contentLength != null) {
+    const length = Number(contentLength);
+    return Number.isFinite(length) && length > 0;
+  }
+  const transferEncoding = req.headers['transfer-encoding'];
+  if (typeof transferEncoding !== 'string') return false;
+  const value = transferEncoding.trim().toLowerCase();
+  return value !== '' && value !== 'identity';
+}
+
 function allowedCorsOrigins() {
   return new Set(String(process.env.AGENTQ_CORS_ALLOWED_ORIGINS || '')
     .split(',')
@@ -151,18 +176,42 @@ function allowedCorsOrigins() {
     .filter(Boolean));
 }
 
+// An Origin header is exactly `scheme://host[:port]`: no userinfo, path, query
+// or fragment, and never empty. A value that is none of those cannot come from
+// a browser, so it is invalid rather than a host to compare. Returns null when
+// the value is not an origin.
+function parseOriginHeader(value) {
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  let url;
+  try { url = new URL(value.trim()); } catch { return null; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '') return null;
+  if (url.pathname !== '/' || url.search !== '' || url.hash !== '') return null;
+  return url;
+}
+
 function corsOriginAllowed(origin, host) {
-  if (!origin) return true;
+  if (origin == null) return true;
+  const url = parseOriginHeader(origin);
+  if (!url) return false;
   if (allowedCorsOrigins().has(origin)) return true;
-  try {
-    const url = new URL(origin);
-    const hostname = url.hostname.replace(/^\[|\]$/g, '');
-    const isLoopback = hostname === 'localhost' || hostname === '::1' ||
-      (net.isIP(hostname) === 4 && hostname.startsWith('127.'));
-    return isLoopback && url.host === host && (url.protocol === 'http:' || url.protocol === 'https:');
-  } catch {
-    return false;
-  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const isLoopback = hostname === 'localhost' || hostname === '::1' ||
+    (net.isIP(hostname) === 4 && hostname.startsWith('127.'));
+  return isLoopback && url.host === host;
+}
+
+// Methods that cannot change state. Every other method is a mutation the CSRF
+// checks below apply to.
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+// Sec-Fetch-Site values a browser sends when the initiating page is not this
+// origin: another site, or a sibling subdomain of the same site.
+const CROSS_SITE_FETCH = new Set(['cross-site', 'same-site']);
+
+function isCrossSiteFetch(req) {
+  const value = req.headers['sec-fetch-site'];
+  return typeof value === 'string' && CROSS_SITE_FETCH.has(value.trim().toLowerCase());
 }
 
 async function handleRequest(req, res, db, resolveAutoModel = null, options = {}) {
@@ -187,9 +236,22 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     }
     // CORS response headers alone do not prevent CSRF: a denied cross-origin
-    // GET can still reach a mutating endpoint such as /api/tasks/next. Refuse
-    // the request before routing so an unreadable response has no side effect.
+    // POST is still delivered (a simple/form request is not gated by the
+    // preflight), so it can reach a mutating endpoint such as
+    // POST /api/tasks/next. Refuse the request before routing so an unreadable
+    // response has no side effect.
     if (!originAllowed) { sendError(res, 'CORS origin denied', 403); return; }
+    // Fetch metadata covers what an Origin check cannot: not every cross-site
+    // request carries an Origin. An unsafe method that a browser announces as
+    // cross-site (or same-site) is refused unless its Origin is one explicitly
+    // allowed above, so a configured CORS client keeps working while a request
+    // with no Origin at all (CLI, worker, curl) is still judged by the CORS and
+    // auth rules that follow.
+    if (!SAFE_METHODS.has(String(req.method || '').toUpperCase()) && isCrossSiteFetch(req)
+        && !(origin && originAllowed)) {
+      sendError(res, 'cross-site request denied', 403);
+      return;
+    }
     if (req.method === 'OPTIONS') {
       if (!origin) { sendError(res, 'CORS origin required', 403); return; }
       res.writeHead(204); res.end(); return;
@@ -235,13 +297,41 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
     }
 
     // Auth check for the whole API when AUTH_TOKEN is set. This covers every
-    // method, not just POST: GET /api/tasks/next claims (mutates) a task, and
-    // plain reads (task prompts/repos, usage/spend, workers) are themselves
-    // sensitive once the server is reachable beyond localhost (--host 0.0.0.0).
+    // method, not just POST: claiming a task mutates state, and plain reads
+    // (task prompts/repos, usage/spend, workers) are themselves sensitive once
+    // the server is reachable beyond localhost (--host 0.0.0.0).
+    //
+    // Order of the gates, which is what a caller observes:
+    //   denied CORS origin / cross-site fetch metadata -> 403, before routing
+    //   AUTH_TOKEN                                     -> 401
+    //   /api/tasks/next method                         -> 405
+    //   body without a JSON media type                 -> 415
+    //   route                                          -> handler or 404
     const authHeader = req.headers.authorization;
     const token = process.env.AUTH_TOKEN;
     if (token && !bearerTokenMatches(authHeader, token)) {
       sendError(res, 'Unauthorized', 401);
+      return;
+    }
+
+    // Claiming is a mutation, so it is POST-only: a GET that claims is exactly
+    // what a cross-site link or an <img> tag can trigger, and no client claims
+    // with GET — the worker posts, bodyless. Checked here, after auth (an
+    // unauthenticated caller learns nothing about the endpoint) and before the
+    // media-type gate (the method decides the answer: 405 wins over 415). Any
+    // other method gets this explicit 405 rather than falling through to 404.
+    if (pathname === '/api/tasks/next' && req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST' });
+      res.end(JSON.stringify({ error: 'POST required to claim a task' }));
+      return;
+    }
+
+    // A request that actually carries a body must declare it as JSON before
+    // any handler parses it. Placed after auth and the claim method gate so an
+    // unauthenticated caller learns nothing about an endpoint's contract;
+    // bodyless requests stay accepted (see declaresBody).
+    if (declaresBody(req) && !isJsonMediaType(req.headers['content-type'])) {
+      sendError(res, 'Content-Type must be application/json', 415);
       return;
     }
 
@@ -262,7 +352,7 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
       return await handleCompleteTask(req, res, db, id);
     }
 
-    if (pathname === '/api/tasks/next' && req.method === 'GET') {
+    if (pathname === '/api/tasks/next') {
       return await handleClaimTask(req, res, db, params, resolveAutoModel);
     }
 

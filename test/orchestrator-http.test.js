@@ -78,6 +78,24 @@ function fetchJSON(path, opts = {}) {
   }));
 }
 
+/**
+ * Like fetch(), but sends exactly the headers given. The default
+ * Content-Type: application/json above would otherwise hide whether an
+ * endpoint accepts a bodyless or untyped request.
+ */
+function rawFetch(path, { port, method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method, headers }, (res) => {
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    req.on('error', reject);
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+
 test('API rejects oversized JSON bodies', async () => {
   const { server, db, port } = await makeTestServer();
   try {
@@ -105,13 +123,14 @@ test('API does not trust arbitrary CORS origins even when Host is spoofed', asyn
   } finally { await closeServer({ server, db }); }
 });
 
-test('denied browser origins cannot claim a task through the GET endpoint', async () => {
+test('denied browser origins cannot claim a task through the claim endpoint', async () => {
   const { server, db, port } = await makeTestServer();
   try {
     const dbMod = require('../src/queue/db.js');
     const task = dbMod.createTask(db, { kind: 'prompt', prompt: 'must remain pending' });
     const res = await fetch('/api/tasks/next', {
       port,
+      method: 'POST',
       headers: { Origin: 'https://attacker.example', Host: 'attacker.example' },
     });
     assert.equal(res.status, 403);
@@ -154,6 +173,89 @@ test('CORS preflight allows only an explicitly configured exact origin', async (
     if (previous == null) delete process.env.AGENTQ_CORS_ALLOWED_ORIGINS;
     else process.env.AGENTQ_CORS_ALLOWED_ORIGINS = previous;
   }
+});
+
+test('an unsafe method announced as cross-site is refused without an allowed Origin', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const body = JSON.stringify({ kind: 'prompt', prompt: 'cross-site form' });
+    for (const site of ['cross-site', 'same-site']) {
+      // No Origin at all: the CORS origin check alone would let this through.
+      const res = await rawFetch('/api/tasks', {
+        port,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(body)),
+          'Sec-Fetch-Site': site,
+        },
+        body,
+      });
+      assert.equal(res.status, 403, `${site} on an unsafe method must be refused`);
+    }
+    assert.equal(dbMod.listTasks(db).length, 0, 'a refused request must not create a task');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a configured CORS origin still mutates when the browser announces cross-site', async () => {
+  const previous = process.env.AGENTQ_CORS_ALLOWED_ORIGINS;
+  process.env.AGENTQ_CORS_ALLOWED_ORIGINS = 'https://dashboard.example';
+  const { server, db, port } = await makeTestServer();
+  try {
+    const res = await fetch('/api/tasks', {
+      port,
+      method: 'POST',
+      headers: { Origin: 'https://dashboard.example', 'Sec-Fetch-Site': 'cross-site' },
+      body: { kind: 'prompt', prompt: 'configured CORS client' },
+    });
+    assert.equal(res.status, 201);
+    assert.equal(res.headers['access-control-allow-origin'], 'https://dashboard.example');
+    assert.equal(require('../src/queue/db.js').listTasks(db).length, 1);
+  } finally {
+    await closeServer({ server, db });
+    if (previous == null) delete process.env.AGENTQ_CORS_ALLOWED_ORIGINS;
+    else process.env.AGENTQ_CORS_ALLOWED_ORIGINS = previous;
+  }
+});
+
+test('safe methods stay served when a browser announces cross-site', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    // A cross-site page cannot read the response (no ACAO), so a read-only
+    // method is not refused on fetch metadata alone.
+    const res = await rawFetch('/api/tasks', { port, headers: { 'Sec-Fetch-Site': 'cross-site' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['access-control-allow-origin'], undefined);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('an empty or non-origin Origin header is refused', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const body = JSON.stringify({ kind: 'prompt', prompt: 'bad origin' });
+    const origins = [
+      '',
+      `http://127.0.0.1:${port}/path`,
+      `http://user:pw@127.0.0.1:${port}`,
+      `http://127.0.0.1:${port}/?a=1`,
+      `http://127.0.0.1:${port}/#frag`,
+    ];
+    for (const Origin of origins) {
+      const res = await rawFetch('/api/tasks', {
+        port,
+        method: 'POST',
+        headers: {
+          Origin,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(body)),
+        },
+        body,
+      });
+      assert.equal(res.status, 403, `Origin ${JSON.stringify(Origin)} must be refused`);
+    }
+    assert.equal(require('../src/queue/db.js').listTasks(db).length, 0);
+  } finally { await closeServer({ server, db }); }
 });
 
 test('mutation endpoints reject non-object JSON bodies', async () => {
@@ -304,46 +406,159 @@ test('GET /api/tasks/:id returns 404 for unknown task', async () => {
 
 // --- Task claim and completion ---
 
-test('GET /api/tasks/next claims a task and returns it', async () => {
+test('POST /api/tasks/next claims a task and returns it', async () => {
   const { server, db, port } = await makeTestServer();
   try {
     require('../src/queue/db.js').createTask(db, { kind: 'prompt', prompt: 'claim me' });
-    const res = await fetchJSON('/api/tasks/next?worker=worker-1&maxAttempts=3', { port });
+    const res = await fetchJSON('/api/tasks/next?worker=worker-1&maxAttempts=3', { port, method: 'POST' });
     assert.equal(res.status, 200);
     assert.equal(res.data.status, 'running');
     assert.equal(res.data.claimed_by, 'worker-1');
   } finally { await closeServer({ server, db }); }
 });
 
-test('unsupported methods cannot claim tasks through /api/tasks/next', async () => {
+test('GET /api/tasks/next no longer claims — 405 with Allow: POST and no side effect', async () => {
   const { server, db, port } = await makeTestServer();
   try {
     const dbMod = require('../src/queue/db.js');
-    const task = dbMod.createTask(db, { kind: 'prompt', prompt: 'GET claims only' });
-    const res = await fetch('/api/tasks/next', { port, method: 'POST', body: {} });
-    assert.equal(res.status, 404);
+    const task = dbMod.createTask(db, { kind: 'prompt', prompt: 'POST claims only' });
+    const res = await rawFetch('/api/tasks/next?worker=worker-1', { port });
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.allow, 'POST');
+    assert.equal(dbMod.getTask(db, task.id).status, 'pending', 'a GET must never take the lease');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('other methods on /api/tasks/next return 405 with Allow: POST', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const task = dbMod.createTask(db, { kind: 'prompt', prompt: 'no other method claims' });
+    for (const method of ['PUT', 'DELETE', 'PATCH']) {
+      const res = await rawFetch('/api/tasks/next', { port, method });
+      assert.equal(res.status, 405, `${method} must not claim or 404`);
+      assert.equal(res.headers.allow, 'POST');
+    }
     assert.equal(dbMod.getTask(db, task.id).status, 'pending');
   } finally { await closeServer({ server, db }); }
 });
 
-test('GET /api/tasks/next returns 204 when no tasks available', async () => {
+test('the claim method gate answers before the body media-type gate', async () => {
   const { server, db, port } = await makeTestServer();
   try {
-    const res = await fetchJSON('/api/tasks/next?worker=worker-1', { port });
+    const dbMod = require('../src/queue/db.js');
+    const task = dbMod.createTask(db, { kind: 'prompt', prompt: 'method wins' });
+    const body = 'kind=prompt';
+    for (const method of ['GET', 'PUT']) {
+      const res = await rawFetch('/api/tasks/next', {
+        port,
+        method,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Length': String(Buffer.byteLength(body)),
+        },
+        body,
+      });
+      assert.equal(res.status, 405, `${method} with an untyped body must answer 405, not 415`);
+      assert.equal(res.headers.allow, 'POST');
+    }
+    assert.equal(dbMod.getTask(db, task.id).status, 'pending');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('POST /api/tasks/next returns 204 when no tasks available', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const res = await fetchJSON('/api/tasks/next?worker=worker-1', { port, method: 'POST' });
     assert.equal(res.status, 204);
     assert.equal(res.data, null);
   } finally { await closeServer({ server, db }); }
 });
 
-test('GET /api/tasks/next does not claim unapproved tasks', async () => {
+test('POST /api/tasks/next does not claim unapproved tasks', async () => {
   const { server, db, port } = await makeTestServer();
   try {
     require('../src/queue/db.js').createTask(db, {
       kind: 'prompt', prompt: 'pending approval',
       trust_level: 'untrusted', approval_required: 1,
     });
-    const res = await fetchJSON('/api/tasks/next?worker=worker-1', { port });
+    const res = await fetchJSON('/api/tasks/next?worker=worker-1', { port, method: 'POST' });
     assert.equal(res.status, 204);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('POST /api/tasks/next keeps claiming bodyless, as CLI callers send it', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const task = dbMod.createTask(db, { kind: 'prompt', prompt: 'bodyless claim' });
+    const res = await rawFetch('/api/tasks/next?worker=bodyless-worker', { port, method: 'POST' });
+    assert.equal(res.status, 200);
+    const claimed = JSON.parse(res.body);
+    assert.equal(claimed.id, task.id);
+    assert.equal(claimed.claimed_by, 'bodyless-worker');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a body-carrying request must declare application/json', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const body = JSON.stringify({ kind: 'prompt', prompt: 'form-encoded' });
+    const res = await rawFetch('/api/tasks', {
+      port,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': String(Buffer.byteLength(body)) },
+      body,
+    });
+    assert.equal(res.status, 415);
+    assert.equal(dbMod.listTasks(db).length, 0, 'a rejected body must not create a task');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('an untyped body is refused rather than parsed as JSON', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const body = JSON.stringify({ kind: 'prompt', prompt: 'untyped' });
+    const res = await rawFetch('/api/tasks', {
+      port,
+      method: 'POST',
+      headers: { 'Content-Length': String(Buffer.byteLength(body)) },
+      body,
+    });
+    assert.equal(res.status, 415);
+    assert.equal(require('../src/queue/db.js').listTasks(db).length, 0);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('application/json with parameters is accepted as a JSON body', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const body = JSON.stringify({ kind: 'prompt', prompt: 'charset param' });
+    const res = await rawFetch('/api/tasks', {
+      port,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(Buffer.byteLength(body)) },
+      body,
+    });
+    assert.equal(res.status, 201);
+    assert.equal(require('../src/queue/db.js').listTasks(db).length, 1);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('documented bodyless POSTs still work without a Content-Type', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    dbMod.registerWorker(db, { id: 'bodyless-hb', name: 'bodyless' });
+
+    // Worker heartbeat and the dashboard's prune button send no body.
+    let res = await rawFetch('/api/workers/bodyless-hb/heartbeat', { port, method: 'POST' });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.body).ok, true);
+
+    res = await rawFetch('/api/tasks/prune', { port, method: 'POST' });
+    assert.equal(res.status, 200);
   } finally { await closeServer({ server, db }); }
 });
 
@@ -515,7 +730,7 @@ test('approved task becomes claimable via /api/tasks/next', async () => {
       kind: 'prompt', prompt: 'approve then claim', approval_required: 1,
     });
     // Not claimable before approval
-    let res = await fetchJSON('/api/tasks/next?worker=worker-1', { port });
+    let res = await fetchJSON('/api/tasks/next?worker=worker-1', { port, method: 'POST' });
     assert.equal(res.status, 204);
 
     // Approve it
@@ -524,7 +739,7 @@ test('approved task becomes claimable via /api/tasks/next', async () => {
     });
 
     // Now claimable
-    res = await fetchJSON('/api/tasks/next?worker=worker-1', { port });
+    res = await fetchJSON('/api/tasks/next?worker=worker-1', { port, method: 'POST' });
     assert.equal(res.status, 200);
     assert.equal(res.data.id, task.id);
     assert.equal(res.data.status, 'running');
@@ -585,7 +800,7 @@ test('GET /api/utilization returns utilization metrics', async () => {
 
 // --- Auth enforcement ---
 
-test('AUTH_TOKEN, when set, gates both reads and the GET claim endpoint, not just POST', async () => {
+test('AUTH_TOKEN, when set, gates both reads and the claim endpoint, not just POST', async () => {
   const { server, db, port } = await makeTestServer();
   const prevToken = process.env.AUTH_TOKEN;
   process.env.AUTH_TOKEN = 'secret';
@@ -601,10 +816,26 @@ test('AUTH_TOKEN, when set, gates both reads and the GET claim endpoint, not jus
     res = await fetchJSON('/api/tasks', { port });
     assert.equal(res.status, 401);
 
-    // Unauthenticated GET /api/tasks/next is rejected — it's a GET, but it
-    // mutates state (claims a task), so it must not bypass auth either.
-    res = await fetchJSON('/api/tasks/next', { port });
+    // Unauthenticated claim POST is rejected.
+    res = await fetchJSON('/api/tasks/next', { port, method: 'POST' });
     assert.equal(res.status, 401);
+
+    // Auth runs before the method gate: an unauthenticated wrong-method
+    // request gets 401, not a 405 that describes the endpoint.
+    res = await rawFetch('/api/tasks/next', { port });
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.allow, undefined);
+
+    // The cross-site fetch-metadata gate sits with the CORS origin gate, before
+    // auth: a cross-site unsafe request is refused without revealing whether a
+    // token would have been accepted.
+    res = await rawFetch('/api/tasks/next', { port, method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } });
+    assert.equal(res.status, 403);
+
+    // An authenticated wrong-method request does get the 405 (Allow: POST).
+    res = await rawFetch('/api/tasks/next', { port, headers: { Authorization: 'Bearer secret' } });
+    assert.equal(res.status, 405);
+    assert.equal(res.headers.allow, 'POST');
 
     // The static dashboard shell itself stays reachable without a token
     // (it embeds no live data and fetches /api/* client-side, which is gated).
@@ -682,7 +913,7 @@ test('Full lifecycle: create → claim → complete via HTTP', async () => {
     assert.ok(res.data.some(t => t.id === taskId));
 
     // 3. Claim task
-    res = await fetchJSON(`/api/tasks/next?worker=lifecycle-worker`, { port });
+    res = await fetchJSON(`/api/tasks/next?worker=lifecycle-worker`, { port, method: 'POST' });
     assert.equal(res.status, 200);
     assert.equal(res.data.id, taskId);
     assert.equal(res.data.status, 'running');
@@ -716,7 +947,7 @@ test('GET /api/export/jsonl returns all task events as NDJSON', async () => {
     assert.equal(res.status, 201);
     const taskId = res.data.id;
 
-    res = await fetchJSON(`/api/tasks/next?worker=export-worker`, { port });
+    res = await fetchJSON(`/api/tasks/next?worker=export-worker`, { port, method: 'POST' });
     assert.equal(res.status, 200);
 
     res = await fetchJSON(`/api/tasks/${taskId}/result`, {

@@ -105,9 +105,13 @@ class OrchestratorWorker {
     params.set('maxAttempts', String(maxAttempts));
     params.set('worker', this.workerId);
     if (leaseMinutes) params.set('leaseMinutes', String(leaseMinutes));
+    // Claiming mutates the queue (the task goes running and the lease is
+    // taken), so the endpoint is POST-only — a GET that claims is exactly what
+    // a cross-site link could trigger. Filters stay in the query string and
+    // the request is bodyless.
     // 204 (no task) is res.ok — _fetch returns null for its empty body
     // before any throw, so no special-case catch is needed here.
-    const task = await this._fetch(`/api/tasks/next?${params}`);
+    const task = await this._fetch(`/api/tasks/next?${params}`, { method: 'POST' });
     // Only a successful claim changes which lease our heartbeats renew:
     // the server's default is 60 min when we didn't request a lease. A
     // failed or empty claim keeps the previous task's lease value.

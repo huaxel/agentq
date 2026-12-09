@@ -1185,7 +1185,7 @@ Important endpoints:
 | --- | --- | --- |
 | `POST` | `/api/tasks` | create a task |
 | `GET` | `/api/tasks` | list/filter tasks |
-| `GET` | `/api/tasks/next` | claim next runnable task |
+| `POST` | `/api/tasks/next` | claim next runnable task |
 | `POST` | `/api/tasks/:id/result` | complete/fail a claimed task |
 | `POST` | `/api/tasks/:id/approve` | approve pending work |
 | `POST` | `/api/tasks/:id/reject` | reject pending work |
@@ -1193,6 +1193,40 @@ Important endpoints:
 | `POST` | `/api/workers/:id/heartbeat` | renew worker/task lease |
 | `GET` | `/api/events` | SSE event stream |
 | `GET` | `/api/tasks/export?format=csv` | export task data |
+
+`/api/tasks/next` is `POST` only: claiming moves a task to running and takes
+its lease, and a `GET` claim is exactly what a cross-site link or `<img>` tag
+triggers. Any other method answers `405` with `Allow: POST`; there is no
+`GET` fallback. Claim filters (`kind`, `model`, `modelOverride`,
+`maxAttempts`, `worker`, `leaseMinutes`) stay in the query string and the
+request is bodyless.
+
+A request that carries a body must declare `Content-Type: application/json`
+(`415` otherwise). Bodyless requests are exempt: a `POST` with no body needs no
+media type, which is how the dashboard's prune button and `curl -X POST` call
+the API. `OrchestratorWorker` sets `Content-Type: application/json` on every
+request it makes, including the bodyless claim and heartbeat, so the media-type
+gate never affects it.
+
+The gates run in this order and the first one that applies answers: denied CORS
+origin or cross-site fetch metadata (`403`, before routing), `AUTH_TOKEN`
+(`401`), the claim method (`405`), a body without a JSON media type (`415`),
+then the route (`404` for an unknown path).
+
+CORS handling is unchanged for configured clients: an origin listed in
+`AGENTQ_CORS_ALLOWED_ORIGINS`, or the exact loopback `Origin`/`Host` pair, is
+still served — including a `POST` the browser announces as
+`Sec-Fetch-Site: cross-site`. What is refused is an unsafe method (`POST`,
+`PUT`, `PATCH`, `DELETE`) announced as `cross-site` or `same-site` without such
+an origin, including when it sends no `Origin` at all. A malformed `Origin` —
+empty, `null`, or one carrying userinfo, a path, a query or a fragment — is
+denied rather than compared. Safe methods, and non-browser requests that send
+no fetch metadata, are unaffected.
+
+Upgrade the worker and the server together. A pre-migration worker claims with
+`GET` and now receives `405`, and a pre-migration server answers a `POST`
+claim with `404`; mixed versions are not supported. No deployment is implied
+by this contract — restart both sides of your own setup in one step.
 
 Run `npm run orchestrator -- --help` for lifecycle and cleanup flags.
 `npm run orchestrator -- migrate --log data/agentq.log` performs the same

@@ -523,6 +523,31 @@ tailscale serve --bg 8088
 Remote mutation endpoints (`POST /refresh` and `/benchmark`) require
 `REFRESH_TOKEN`; send it in `X-Refresh-Token`, never in a query string.
 
+Both are `POST` only, and both refuse a request that a browser page on another
+site could have made: `Sec-Fetch-Site: cross-site` is rejected, and an `Origin`
+header must be exactly the origin of the `Host` the request arrived on. An
+`Origin` that is present but empty, `null`, or that carries userinfo, a path, a
+query or a fragment cannot come from a browser and is refused too.
+`X-Forwarded-Host` and `X-Forwarded-Proto` are ignored. A reverse proxy in
+front of this process must therefore preserve the public `Host` it received
+(`proxy_set_header Host $host`) and must never rewrite `Origin`: rewriting
+`Origin` to match a rewritten `Host` satisfies the check for every caller,
+which is the same as not having it. This holds even with a valid
+`X-Refresh-Token` — the token says who may mutate, the origin check says
+whether a page could. Non-browser callers (curl, scripts) send no `Origin` and
+keep the existing token and bind rules. A same-origin dashboard page is
+unaffected — its own form or `fetch` call carries a matching `Origin`.
+
+Gate order is fixed. `/refresh` answers any method but `POST` with `405`
+(`Allow: POST`) before looking at the origin or the token; `/benchmark` only
+handles `POST` and answers another method with the dashboard's `404`. After
+that, both check the cross-site/origin rules (`403`), then the
+`REFRESH_TOKEN`/bind rules (`403`). `/benchmark` then applies its 64 KB
+`Content-Length`/drained-body limit (`413`) and requires
+`Content-Type: application/json` (`415`) — it edits the registry, so an untyped
+body is refused instead of parsed. `/refresh` stays bodyless and needs no media
+type.
+
 ## Configuration checklist
 
 When adding a subscription or provider:
