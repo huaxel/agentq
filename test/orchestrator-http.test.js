@@ -912,6 +912,76 @@ test('GET /api/utilization returns utilization metrics', async () => {
   } finally { await closeServer({ server, db }); }
 });
 
+// Count SQL executions (not prepares) for one request: wrap db.prepare so every
+// all/get/run/iterate is tallied while the database behaves as before.
+function countExecutions(db) {
+  const counts = { executed: 0 };
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const stmt = prepare(sql);
+    for (const method of ['all', 'get', 'run', 'iterate']) {
+      const run = stmt[method].bind(stmt);
+      stmt[method] = (...args) => { counts.executed += 1; return run(...args); };
+    }
+    return stmt;
+  };
+  counts.reset = () => { counts.executed = 0; return counts; };
+  return counts;
+}
+
+test('GET /api/utilization reads the whole view in two statements and keeps its per-definition pick', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbM = require('../src/queue/db.js');
+    // One provider with two global metrics, one with a model-scoped single
+    // metric, and an expired lease that must not consume capacity.
+    dbM.setRateLimit(db, { provider: 'util-multi', metric: 'concurrent', limit_val: 4 });
+    dbM.setRateLimit(db, { provider: 'util-multi', metric: 'rpm', limit_val: 10 });
+    dbM.setRateLimit(db, { provider: 'util-model', metric: 'tpm', model: 'm1', limit_val: 100 });
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const past = new Date(Date.now() - 3_600_000).toISOString();
+    dbM.leaseResource(db, { id: 'l-concurrent', provider: 'util-multi', metric: 'concurrent', amount: 3, task_id: 't0', expires_at: future });
+    dbM.leaseResource(db, { id: 'l-rpm', provider: 'util-multi', metric: 'rpm', amount: 2, task_id: 't1', expires_at: future });
+    dbM.leaseResource(db, { id: 'l-rpm-expired', provider: 'util-multi', metric: 'rpm', amount: 7, task_id: 't2', expires_at: past });
+    dbM.leaseResource(db, { id: 'l-tpm', provider: 'util-model', model: 'm1', metric: 'tpm', amount: 40, task_id: 't3', expires_at: future });
+
+    const executions = countExecutions(db);
+
+    executions.reset();
+    const res = await fetchJSON('/api/utilization', { port });
+    assert.equal(res.status, 200);
+    assert.equal(executions.executed, 2, 'the whole view is two statements, not one per definition');
+    assert.equal(res.data.length, 3, 'one entry per rate-limit definition');
+
+    // Shape is unchanged, expired leases excluded.
+    assert.deepEqual(res.data.find(row => row.provider === 'util-model'), {
+      provider: 'util-model', metric: 'tpm', model: 'm1', limit: 100,
+      used: 40, remaining: 60, utilization: 40,
+    });
+    // util-multi's two definitions both report the first block of their scope
+    // ("concurrent" sorts first), which is what the endpoint has always done:
+    // one entry per definition, each holding that scope's first block.
+    assert.deepEqual(res.data.filter(row => row.provider === 'util-multi').map(row => row.metric), ['concurrent', 'concurrent']);
+    assert.deepEqual(res.data.find(row => row.provider === 'util-multi'), {
+      provider: 'util-multi', metric: 'concurrent', model: null, limit: 4,
+      used: 3, remaining: 1, utilization: 75,
+    });
+    // The unfiltered view still equals the per-definition expression it replaced.
+    assert.deepEqual(res.data, dbM.getRateLimits(db).map(
+      rl => dbM.getProviderUtilization(db, rl.provider, rl.model || undefined)[0] || { metric: rl.metric, provider: rl.provider },
+    ));
+
+    const byProvider = await fetchJSON('/api/utilization?provider=util-multi', { port });
+    assert.deepEqual(byProvider.data.map(row => row.metric), ['concurrent', 'rpm'], 'filtered view keeps metric order');
+    assert.equal(byProvider.data.find(row => row.metric === 'concurrent').used, 3);
+    assert.equal(byProvider.data.find(row => row.metric === 'rpm').used, 2, 'the expired lease does not count');
+
+    const byModel = await fetchJSON('/api/utilization?provider=util-model&model=m1', { port });
+    assert.deepEqual(byModel.data, dbM.getProviderUtilization(db, 'util-model', 'm1'));
+    assert.equal(byModel.data[0].used, 40);
+  } finally { await closeServer({ server, db }); }
+});
+
 // --- Auth enforcement ---
 
 test('AUTH_TOKEN, when set, gates both reads and the claim endpoint, not just POST', async () => {

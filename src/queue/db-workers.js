@@ -215,15 +215,93 @@ function acquireRateLimitLeaseWithinTx(db, provider, model, taskId, leaseTtlMinu
   return leaseResults;
 }
 
-/**
- * Get effective rate-limit utilization (used / limit) for a provider.
- * When `model` is provided, returns utilization scoped to that model;
- * when null, returns utilization across all models.
- */
-function getProviderUtilization(db, provider, model) {
-  const limits = getRateLimits(db, provider);
-  if (!limits.length) return [];
+// --- Utilization ---
 
+/**
+ * Map key for a lease scope. A model-less scope (`undefined` = every model for
+ * the provider+metric, `null` = only leases recorded with no model) must not
+ * collide with a model named like the empty string, so the key is the JSON of
+ * the scope tuple.
+ */
+function leaseScopeKey(provider, metric, model) {
+  return JSON.stringify(model === undefined ? [provider, metric] : [provider, metric, model]);
+}
+
+/**
+ * Sum active lease amounts once per provider/metric and once per
+ * provider/metric/model.
+ *
+ * getActiveLeases answers one scope per call; a view that reports many limits
+ * wants all of them, and read one at a time it cost one query per metric. Both
+ * groupings travel in one statement, each over the same rows under the same
+ * expiry bound, so the provider-wide total and the model split cannot disagree
+ * about which leases are active.
+ *
+ * Every total is a SQLite SUM over the lease rows themselves. Adding model
+ * subtotals together in JS would not be the same number: doubles do not add
+ * associatively, so a metric total sitting on a displayed-rounding threshold
+ * (0.015 + 0.015 + 0.005 = 0.035) can come out as 0.034999999999999996 — 0.03
+ * once rounded — while the sum of its model subtotals rounds to 0.04.
+ *
+ * Active leases are deleted when released, so the scan is bounded by the leases
+ * currently held rather than by expired history, and idx_rate_leases_expires
+ * serves the range.
+ *
+ * @param {string|null} provider restricts the read to one provider; null reads
+ *   every provider (the whole-view case)
+ * @returns {{byMetric: Map<string, number>, byScope: Map<string, number>}}
+ *   byMetric sums every model of a provider+metric; byScope keeps the models
+ *   apart, with a null key for leases recorded without one.
+ */
+function activeLeaseTotals(db, provider = null, ts = nowIso()) {
+  const providerClause = provider == null ? '' : 'AND provider = ?';
+  const rows = db.prepare(`
+    SELECT 'metric' AS scope, provider, metric, NULL AS model, SUM(amount) AS total
+    FROM rate_leases
+    WHERE expires_at > ? ${providerClause}
+    GROUP BY provider, metric
+    UNION ALL
+    SELECT 'model' AS scope, provider, metric, model, SUM(amount) AS total
+    FROM rate_leases
+    WHERE expires_at > ? ${providerClause}
+    GROUP BY provider, metric, model
+  `).all(...(provider == null ? [ts, ts] : [ts, provider, ts, provider]));
+  const byMetric = new Map();
+  const byScope = new Map();
+  for (const row of rows) {
+    if (row.scope === 'metric') {
+      byMetric.set(leaseScopeKey(row.provider, row.metric, undefined), row.total);
+    } else {
+      byScope.set(leaseScopeKey(row.provider, row.metric, row.model), row.total);
+    }
+  }
+  return { byMetric, byScope };
+}
+
+/** Used capacity for one scope, matching getActiveLeases' model semantics. */
+function activeLeaseTotalFor(totals, provider, metric, model) {
+  const scope = model === undefined ? totals.byMetric : totals.byScope;
+  return scope.get(leaseScopeKey(provider, metric, model)) || 0;
+}
+
+function utilizationBlock(limit, model, totalUsed) {
+  return {
+    provider: limit.provider,
+    metric: limit.metric,
+    model,
+    limit: limit.limit_val,
+    used: Math.round(totalUsed * 100) / 100,
+    remaining: Math.max(0, limit.limit_val - totalUsed),
+    utilization: Math.round((totalUsed / limit.limit_val) * 10000) / 100,
+  };
+}
+
+/**
+ * Utilization blocks for one provider's limits in one model scope, reading the
+ * used amounts from an already-computed `totals` snapshot instead of querying
+ * per metric.
+ */
+function utilizationFor(limits, provider, model, totals) {
   // When model is specified, try to find a model-specific limit for that
   // model. If found, return utilization for that specific limit.
   if (model) {
@@ -231,19 +309,11 @@ function getProviderUtilization(db, provider, model) {
       l => l.provider === provider && l.model === model,
     );
     if (modelSpecificLimits.length) {
-      return modelSpecificLimits.map(limit => {
-        const activeLeases = getActiveLeases(db, provider, limit.metric, model);
-        const totalUsed = activeLeases.length ? activeLeases[0].total : 0;
-        return {
-          provider: limit.provider,
-          metric: limit.metric,
-          model,
-          limit: limit.limit_val,
-          used: Math.round(totalUsed * 100) / 100,
-          remaining: Math.max(0, limit.limit_val - totalUsed),
-          utilization: Math.round((totalUsed / limit.limit_val) * 10000) / 100,
-        };
-      });
+      return modelSpecificLimits.map(limit => utilizationBlock(
+        limit,
+        model,
+        activeLeaseTotalFor(totals, provider, limit.metric, model),
+      ));
     }
     // No model-specific limit found — fall through to global limits below
   }
@@ -258,19 +328,120 @@ function getProviderUtilization(db, provider, model) {
     return [...map.values()];
   })();
 
-  return limitsToReport.map(limit => {
-    const queryModel = limit.model || undefined;
-    const activeLeases = getActiveLeases(db, provider, limit.metric, queryModel);
-    const totalUsed = activeLeases.length ? activeLeases[0].total : 0;
-    return {
-      provider: limit.provider,
-      metric: limit.metric,
-      model: limit.model || model || null,
-      limit: limit.limit_val,
-      used: Math.round(totalUsed * 100) / 100,
-      remaining: Math.max(0, limit.limit_val - totalUsed),
-      utilization: Math.round((totalUsed / limit.limit_val) * 10000) / 100,
-    };
+  return limitsToReport.map(limit => utilizationBlock(
+    limit,
+    limit.model || model || null,
+    activeLeaseTotalFor(totals, provider, limit.metric, limit.model || undefined),
+  ));
+}
+
+/**
+ * Get effective rate-limit utilization (used / limit) for a provider.
+ * When `model` is provided, returns utilization scoped to that model;
+ * when null, returns utilization across all models.
+ */
+function getProviderUtilization(db, provider, model) {
+  const limits = getRateLimits(db, provider);
+  if (!limits.length) return [];
+  return utilizationFor(limits, provider, model, activeLeaseTotals(db, provider));
+}
+
+/**
+ * Every configured limit in the order getRateLimits(db, provider) returns one
+ * provider's limits — the (provider, metric, model) primary key — carrying the
+ * rowid along.
+ *
+ * The order has to come from SQLite. Its BINARY collation compares UTF-8
+ * bytes, while JS compares UTF-16 code units, and the two disagree as soon as
+ * a name holds a supplementary character: `model-\u{1F600}` sorts after
+ * `model-\u{FF5E}` in SQLite and before it in JS. Keeping the rowid lets the
+ * caller restore insertion order with a numeric sort instead of matching
+ * SQLite's collation by hand.
+ */
+function readLimitsInPrimaryKeyOrder(db) {
+  return db.prepare(`
+    SELECT rowid AS row_id, * FROM rate_limits
+    ORDER BY provider, metric, model
+  `).all();
+}
+
+/**
+ * The first utilization block for every model scope of one provider, built
+ * from that provider's limits in primary-key order.
+ *
+ * listUtilization reports only the first block of each definition's scope. That
+ * selection rule is utilizationFor's: a limit of the definition's own model
+ * wins over the global limits, which in turn win over the first limit per
+ * metric. Every branch picks a row by primary-key order, so one pass over a
+ * provider's limits answers all of its scopes — re-running the filters once per
+ * definition would be O(definitions × that provider's limits).
+ *
+ * @param {object} totals the activeLeaseTotals snapshot the blocks read from
+ * @param {object[]} limits one provider's limits in primary-key order
+ * @param {string} provider the provider those limits belong to
+ * @returns {(model: string|undefined) => object|null} block lookup by scope
+ */
+function firstBlockByScope(totals, limits, provider) {
+  const firstByModel = new Map();
+  const firstByMetric = new Map();
+  for (const limit of limits) {
+    if (!firstByModel.has(limit.model)) firstByModel.set(limit.model, limit);
+    if (!firstByMetric.has(limit.metric)) firstByMetric.set(limit.metric, limit);
+  }
+  // A global limit wins over the per-metric fallback, and NULL and '' models
+  // both count as global.
+  const firstReported = limits.find(limit => !limit.model)
+    || firstByMetric.values().next().value
+    || null;
+
+  return (model) => {
+    if (model) {
+      const exact = firstByModel.get(model);
+      if (exact) {
+        return utilizationBlock(exact, model, activeLeaseTotalFor(totals, provider, exact.metric, model));
+      }
+    }
+    if (!firstReported) return null;
+    return utilizationBlock(
+      firstReported,
+      firstReported.model || model || null,
+      activeLeaseTotalFor(totals, provider, firstReported.metric, firstReported.model || undefined),
+    );
+  };
+}
+
+/**
+ * Utilization for every configured rate-limit definition: the unfiltered
+ * view behind `GET /api/utilization`.
+ *
+ * One block per definition, selected the way that endpoint has always selected
+ * it — the first utilization block for the definition's own provider and model
+ * scope — so a scope with several metrics still yields one entry per
+ * definition. Reporting that used to cost a rate-limit read and a lease read
+ * per definition; it is now two reads for the whole view.
+ */
+function listUtilization(db) {
+  const limits = readLimitsInPrimaryKeyOrder(db);
+  if (!limits.length) return [];
+  const totals = activeLeaseTotals(db);
+
+  const limitsByProvider = new Map();
+  for (const limit of limits) {
+    const group = limitsByProvider.get(limit.provider);
+    if (group) group.push(limit);
+    else limitsByProvider.set(limit.provider, [limit]);
+  }
+  const blocksByProvider = new Map();
+  for (const [provider, providerLimits] of limitsByProvider) {
+    blocksByProvider.set(provider, firstBlockByScope(totals, providerLimits, provider));
+  }
+
+  // Definitions are reported in insertion order, which is the order the
+  // whole-table read behind the old per-definition loop returned. The rows are
+  // in primary-key order here, so rowid puts them back.
+  return [...limits].sort((a, b) => a.row_id - b.row_id).map((limit) => {
+    const block = blocksByProvider.get(limit.provider)(limit.model || undefined);
+    return block || { metric: limit.metric, provider: limit.provider };
   });
 }
 
@@ -287,4 +458,5 @@ module.exports = {
   getActiveLeases,
   acquireRateLimitLeaseWithinTx,
   getProviderUtilization,
+  listUtilization,
 };

@@ -90,6 +90,7 @@ const {
   getActiveLeases,
   acquireRateLimitLeaseWithinTx,
   getProviderUtilization,
+  listUtilization,
 } = require('./db-workers.js');
 const {
   migrateAgentqLog,
@@ -145,6 +146,7 @@ module.exports = {
   getActiveLeases,
   acquireRateLimitLeaseWithinTx,
   getProviderUtilization,
+  listUtilization,
   approveTask,
   rejectTask,
   listPendingApprovals,

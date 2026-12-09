@@ -18,6 +18,7 @@ const { openDb, initSchema, createTask: createRawTask, claimNextTask, completeTa
   approveTask, rejectTask, listPendingApprovals,
   blockingDependencies, listDispatchClaims,
   getProviderUtilization,
+  listUtilization,
   updatePendingTask, updateTaskPriority, updateTaskPrompt,
 } = require('../src/queue/db.js');
 const { pinnedTask } = require('./helpers/pinned-issue.js');
@@ -1477,5 +1478,327 @@ test('the single-field helpers apply the same pending-only invariant', () => {
     assertRefused(() => updateTaskPriority(db, claimed.id, 1), /status/, 409);
     assertRefused(() => updateTaskPrompt(db, claimed.id, 'nope'), /status/, 409);
     assertRefused(() => updateTaskPriority(db, '00000000-0000-4000-8000-000000000000', 1), /not found/, 404);
+  } finally { closeDb({ db }); }
+});
+
+// --- Query budget: page dependencies and utilization views ---
+
+/**
+ * Count SQL executions, not prepares: wrap db.prepare so every all/get/run/
+ * iterate on a prepared statement is tallied while the database behaves
+ * exactly as before. `reset()` starts a fresh count at a phase boundary.
+ */
+function countExecutions(db) {
+  const counts = { prepared: 0, executed: 0 };
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    counts.prepared += 1;
+    const stmt = prepare(sql);
+    for (const method of ['all', 'get', 'run', 'iterate']) {
+      const run = stmt[method].bind(stmt);
+      stmt[method] = (...args) => { counts.executed += 1; return run(...args); };
+    }
+    return stmt;
+  };
+  counts.reset = () => { counts.prepared = 0; counts.executed = 0; return counts; };
+  return counts;
+}
+
+/**
+ * Bulk-insert `n` pending tasks with distinct created_at values and no events.
+ * The stamps sit in 2100 so these rows always sort above tasks made with the
+ * real clock, whatever day the suite runs.
+ */
+function insertTasks(db, n) {
+  const insert = db.prepare(`
+    INSERT INTO tasks (id, kind, status, priority, prompt, created_at)
+    VALUES (?, 'prompt', 'pending', 0, 'bulk', ?)
+  `);
+  const ids = [];
+  db.exec('BEGIN');
+  for (let i = 0; i < n; i += 1) {
+    const id = `bulk-${String(i).padStart(5, '0')}`;
+    insert.run(id, new Date(Date.UTC(2100, 0, 1) + i * 1000).toISOString());
+    ids.push(id);
+  }
+  db.exec('COMMIT');
+  return ids;
+}
+
+test('listTasks reads a page\'s dependencies in one statement, not one per task', () => {
+  const { db } = makeDb();
+  try {
+    const counts = countExecutions(db);
+    const small = [createTask(db, { kind: 'prompt', prompt: 'a' }), createTask(db, { kind: 'prompt', prompt: 'b' })];
+    db.prepare('INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)').run(small[1].id, small[0].id);
+
+    counts.reset();
+    const smallPage = listTasks(db, { limit: 10 });
+    assert.equal(smallPage.length, 2);
+    assert.equal(counts.executed, 2, 'a small page costs the page read plus one dependency read');
+    assert.deepEqual(smallPage.find(t => t.id === small[1].id).depends_on, [small[0].id]);
+
+    // The CLI status view asks for 10_000 rows: the count must not grow with
+    // the page, and the page must not bind one variable per task.
+    const ids = insertTasks(db, 10_000);
+    const insertDep = db.prepare('INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)');
+    db.exec('BEGIN');
+    for (let i = 0; i < ids.length; i += 100) {
+      if (i > 0) insertDep.run(ids[i], ids[i - 1]);
+      insertDep.run(ids[i], small[0].id);
+    }
+    db.exec('COMMIT');
+
+    counts.reset();
+    const largePage = listTasks(db, { limit: 10_000 });
+    assert.equal(largePage.length, 10_000, 'the whole 10_000-row page comes back');
+    assert.equal(counts.executed, 2, 'a 10_000-row page still costs two executions');
+    assert.deepEqual(
+      largePage.find(t => t.id === ids[9_900]).depends_on,
+      [ids[9_899], small[0].id].sort(),
+    );
+    assert.equal(largePage.find(t => t.id === ids[9_899]).depends_on, null);
+  } finally { closeDb({ db }); }
+});
+
+test('listTasks keeps filtering, created_at order, pagination and nullable dependencies', () => {
+  const { db } = makeDb();
+  try {
+    const ids = insertTasks(db, 6);
+    db.prepare("UPDATE tasks SET kind = 'github_issue' WHERE id = ?").run(ids[1]);
+    db.prepare("UPDATE tasks SET status = 'running' WHERE id = ?").run(ids[4]);
+    const insertDep = db.prepare('INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)');
+    // Inserted out of order: the read reports dependencies sorted by id, as
+    // the per-task query always did.
+    insertDep.run(ids[5], ids[2]);
+    insertDep.run(ids[5], ids[0]);
+    insertDep.run(ids[5], ids[1]);
+
+    const all = listTasks(db, { limit: 50 });
+    assert.deepEqual(all.map(t => t.id), [...ids].reverse(), 'newest created_at first');
+    for (const task of all) {
+      const deps = listDependencies(db, task.id).map(row => row.depends_on_task_id);
+      assert.deepEqual(task.depends_on, deps.length ? deps : null, `dependencies of ${task.id}`);
+    }
+    assert.deepEqual(all.find(t => t.id === ids[5]).depends_on, [ids[0], ids[1], ids[2]].sort());
+    assert.equal(all.find(t => t.id === ids[3]).depends_on, null, 'a task without dependencies is null');
+
+    assert.deepEqual(listTasks(db, { status: 'running' }).map(t => t.id), [ids[4]]);
+    assert.deepEqual(listTasks(db, { kind: 'github_issue' }).map(t => t.id), [ids[1]]);
+    assert.deepEqual(listTasks(db, { status: 'pending', kind: 'prompt', limit: 2, offset: 1 }).map(t => t.id), [ids[3], ids[2]]);
+    assert.deepEqual(listTasks(db, { limit: 0 }), [], 'an empty page reads nothing extra');
+  } finally { closeDb({ db }); }
+});
+
+/**
+ * The utilization algorithm as it read before the grouped rewrite: one
+ * rate-limit read per provider and one lease read per metric, built from
+ * getActiveLeases, which kept its per-scope form for admission.
+ */
+function legacyUtilization(db, provider, model) {
+  const block = (limit, reportedModel, totalUsed) => ({
+    provider: limit.provider,
+    metric: limit.metric,
+    model: reportedModel,
+    limit: limit.limit_val,
+    used: Math.round(totalUsed * 100) / 100,
+    remaining: Math.max(0, limit.limit_val - totalUsed),
+    utilization: Math.round((totalUsed / limit.limit_val) * 10000) / 100,
+  });
+  const used = (metric, queryModel) => {
+    const active = getActiveLeases(db, provider, metric, queryModel);
+    return active.length ? active[0].total : 0;
+  };
+  const limits = getRateLimits(db, provider);
+  if (!limits.length) return [];
+  if (model) {
+    const modelSpecific = limits.filter(l => l.provider === provider && l.model === model);
+    if (modelSpecific.length) {
+      return modelSpecific.map(limit => block(limit, model, used(limit.metric, model)));
+    }
+  }
+  const globalLimits = limits.filter(l => !l.model || l.model === '');
+  const report = globalLimits.length ? globalLimits : (() => {
+    const seen = new Map();
+    for (const l of limits) if (!seen.has(l.metric)) seen.set(l.metric, l);
+    return [...seen.values()];
+  })();
+  return report.map(limit => block(limit, limit.model || model || null, used(limit.metric, limit.model || undefined)));
+}
+
+/**
+ * Multi-provider, multi-metric, multi-model fixture: global and per-model
+ * limits, a model with no limit of its own (fallback), a provider without
+ * global limits, fractional amounts, and one expired lease that must not
+ * count.
+ */
+const EMOJI_MODEL = 'model-\u{1F600}';
+const FULLWIDTH_MODEL = 'model-\uFF5E';
+
+function seedUtilization(db) {
+  const limits = [
+    ['alpha', 'tpm', '', 100],
+    ['alpha', 'zzz', 'model-b', 50],
+    ['alpha', 'rpm', '', 10],
+    ['alpha', 'zzz', 'model-a', 75],
+    ['alpha', 'daily', 'model-a', 500],
+    ['beta', 'concurrent', 'model-c', 4],
+    ['beta', 'concurrent', 'model-d', 4],
+    ['beta', 'tpm', 'model-c', 1000],
+    ['gamma', 'rpm', '', 60],
+    // One metric, two models, one of them non-BMP. SQLite's BINARY collation
+    // compares UTF-8 bytes, so the fullwidth tilde sorts before the emoji; JS
+    // string order compares UTF-16 code units and puts the emoji first.
+    ['unicode', 'concurrent', EMOJI_MODEL, 10],
+    ['unicode', 'concurrent', FULLWIDTH_MODEL, 20],
+    // A metric total sitting exactly on the displayed-rounding threshold:
+    // 0.015 + 0.015 + 0.005 is 0.035, which SQLite accumulates as
+    // 0.034999999999999996 and reports as 0.03.
+    ['delta', 'tokens', '', 10],
+  ];
+  for (const [provider, metric, model, limit_val] of limits) setRateLimit(db, { provider, metric, model, limit_val });
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const past = new Date(Date.now() - 3_600_000).toISOString();
+  const leases = [
+    ['alpha', 'tpm', null, 3], ['alpha', 'tpm', 'model-a', 2], ['alpha', 'rpm', null, 1],
+    ['alpha', 'daily', 'model-a', 120.5], ['alpha', 'zzz', 'model-b', 7], ['alpha', 'zzz', null, 1],
+    ['beta', 'concurrent', 'model-c', 2], ['beta', 'tpm', 'model-c', 10], ['gamma', 'rpm', null, 1],
+    ['unicode', 'concurrent', EMOJI_MODEL, 1], ['unicode', 'concurrent', FULLWIDTH_MODEL, 5],
+    ['delta', 'tokens', 'model-a', 0.015], ['delta', 'tokens', 'model-b', 0.015],
+    ['delta', 'tokens', 'model-a', 0.005],
+  ];
+  leases.forEach(([provider, metric, model, amount], i) => leaseResource(db, {
+    id: `lease-${i}`, provider, model, metric, amount, task_id: `task-${i}`, expires_at: future,
+  }));
+  leaseResource(db, {
+    id: 'lease-expired', provider: 'alpha', model: null, metric: 'rpm', amount: 99,
+    task_id: 'task-expired', expires_at: past,
+  });
+}
+
+test('getProviderUtilization matches the per-metric reads across providers, models and expiry', () => {
+  const { db } = makeDb();
+  try {
+    seedUtilization(db);
+    for (const provider of ['alpha', 'beta', 'gamma', 'delta', 'unicode', 'no-such-provider']) {
+      for (const model of [undefined, null, 'model-a', 'model-b', 'model-c', EMOJI_MODEL, FULLWIDTH_MODEL]) {
+        assert.deepEqual(
+          getProviderUtilization(db, provider, model),
+          legacyUtilization(db, provider, model),
+          `${provider} / ${String(model)}`,
+        );
+      }
+    }
+    // The expired lease is excluded and the live ones are summed.
+    const tpm = getProviderUtilization(db, 'alpha', undefined).find(row => row.metric === 'tpm');
+    assert.equal(tpm.used, 5);
+    assert.equal(tpm.remaining, 95);
+    assert.equal(tpm.utilization, 5);
+    const rpm = getProviderUtilization(db, 'alpha', undefined).find(row => row.metric === 'rpm');
+    assert.equal(rpm.used, 1, 'an expired lease does not consume capacity');
+
+    // Model-scoped fallback: a model with no limit of its own reports the
+    // global limits under that model name.
+    const fallback = getProviderUtilization(db, 'alpha', 'model-z');
+    assert.deepEqual(fallback.map(row => row.metric), ['rpm', 'tpm']);
+    assert.deepEqual(fallback.map(row => row.model), ['model-z', 'model-z']);
+    assert.equal(fallback.find(row => row.metric === 'tpm').used, 5, 'a global limit sums every model');
+
+    // Fractional total on the rounding threshold: 0.015 + 0.015 + 0.005 is
+    // 0.035, and SQLite's own accumulation of those rows is 0.034999999999999996,
+    // which displays as 0.03. Adding the two model subtotals together in JS
+    // instead yields exactly 0.035, which rounds up to 0.04.
+    const delta = getProviderUtilization(db, 'delta', undefined);
+    assert.deepEqual(delta.map(row => [row.metric, row.used, row.utilization]), [['tokens', 0.03, 0.35]]);
+
+    // A model with no limit of its own falls back to the first limit for the
+    // metric, and "first" is SQLite's BINARY order: the fullwidth tilde sorts
+    // before the emoji by UTF-8 bytes, so the emoji model's limit is not the one
+    // reported. JS string order would pick the emoji model instead.
+    const unicodeFallback = getProviderUtilization(db, 'unicode', 'model-none');
+    assert.deepEqual(unicodeFallback.map(row => [row.model, row.limit]), [[FULLWIDTH_MODEL, 20]]);
+  } finally { closeDb({ db }); }
+});
+
+test('getProviderUtilization reads its limits and leases in two statements', () => {
+  const { db } = makeDb();
+  try {
+    seedUtilization(db);
+    const counts = countExecutions(db);
+
+    counts.reset();
+    const filtered = getProviderUtilization(db, 'alpha', undefined);
+    assert.equal(filtered.length, 2);
+    assert.equal(counts.executed, 2, 'one limits read plus one grouped lease read');
+
+    counts.reset();
+    getProviderUtilization(db, 'alpha', 'model-a');
+    assert.equal(counts.executed, 2);
+
+    counts.reset();
+    assert.deepEqual(getProviderUtilization(db, 'no-such-provider', null), []);
+    assert.equal(counts.executed, 1, 'a provider without limits reads no leases');
+  } finally { closeDb({ db }); }
+});
+
+test('listUtilization reports one block per rate-limit definition and matches the old per-row pick', () => {
+  const { db } = makeDb();
+  try {
+    seedUtilization(db);
+    const definitions = getRateLimits(db).length;
+    const counts = countExecutions(db);
+
+    counts.reset();
+    const rows = listUtilization(db);
+    assert.equal(counts.executed, 2, 'the whole view is two reads, however many definitions exist');
+    assert.equal(rows.length, definitions);
+    // The endpoint has always picked the first block of each definition's own
+    // provider+model scope; that pick is preserved, not "fixed".
+    assert.deepEqual(rows, getRateLimits(db).map(
+      rl => legacyUtilization(db, rl.provider, rl.model || undefined)[0] || { metric: rl.metric, provider: rl.provider },
+    ));
+    assert.deepEqual(listUtilization(db), rows, 'repeated reads report the same blocks in the same order');
+
+    // One entry per definition, in insertion order, each holding its own
+    // model's limit. The two models here differ only in a supplementary
+    // character, and SQLite's BINARY order (UTF-8 bytes) puts the fullwidth
+    // tilde first while JS string order (UTF-16 code units) puts the emoji
+    // first: the definitions are read in primary-key order and put back by
+    // rowid, so this list must follow insertion order, not either model order.
+    // The metric total is SQLite's too: 0.015 + 0.015 + 0.005 displays as
+    // 0.03, where a JS sum of the model subtotals displays 0.04.
+    assert.deepEqual(
+      rows.filter(row => row.provider === 'unicode').map(row => [row.model, row.limit, row.used]),
+      [[EMOJI_MODEL, 10, 1], [FULLWIDTH_MODEL, 20, 5]],
+      'one entry per definition, in insertion order',
+    );
+    assert.deepEqual(
+      rows.filter(row => row.provider === 'delta').map(row => [row.metric, row.used, row.utilization]),
+      [['tokens', 0.03, 0.35]],
+    );
+
+    // Growth in definitions and leases must not add executions.
+    for (let i = 0; i < 12; i += 1) {
+      setRateLimit(db, { provider: `bulk-${i % 3}`, metric: `metric-${i}`, model: i % 2 ? 'm' : '', limit_val: 10 + i });
+      leaseResource(db, {
+        id: `bulk-lease-${i}`, provider: `bulk-${i % 3}`, model: i % 2 ? 'm' : null, metric: `metric-${i}`,
+        amount: 1, task_id: `bulk-task-${i}`, expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+    }
+    counts.reset();
+    const grown = listUtilization(db);
+    assert.equal(counts.executed, 2);
+    assert.equal(grown.length, definitions + 12);
+    assert.deepEqual(grown, getRateLimits(db).map(
+      rl => legacyUtilization(db, rl.provider, rl.model || undefined)[0] || { metric: rl.metric, provider: rl.provider },
+    ));
+  } finally { closeDb({ db }); }
+});
+
+test('listUtilization and getProviderUtilization return nothing without rate limits', () => {
+  const { db } = makeDb();
+  try {
+    assert.deepEqual(listUtilization(db), []);
+    assert.deepEqual(getProviderUtilization(db, 'p', null), []);
   } finally { closeDb({ db }); }
 });

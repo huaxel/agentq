@@ -1330,11 +1330,27 @@ function listTasks(db, { status, kind, limit = 50, offset = 0 } = {}) {
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const tasks = db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
     .all(...params, limit, offset);
-  // Attach dependencies to each task
-  const depStmt = db.prepare('SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?');
+  if (!tasks.length) return tasks;
+  // Attach dependencies to each task. The whole page reads them in one
+  // statement: a lookup per row made the page cost one query per task, and the
+  // CLI status view asks for 10_000 rows. The ids travel as one JSON array in
+  // a single bound parameter, so the statement binds one parameter however
+  // large the page is (SQLite caps bound variables, not array elements).
+  const rows = db.prepare(`
+    SELECT td.task_id, td.depends_on_task_id
+    FROM task_dependencies td
+    WHERE td.task_id IN (SELECT value FROM json_each(?))
+    ORDER BY td.task_id, td.depends_on_task_id
+  `).all(JSON.stringify(tasks.map(task => task.id)));
+  const depsByTask = new Map();
+  for (const row of rows) {
+    const deps = depsByTask.get(row.task_id);
+    if (deps) deps.push(row.depends_on_task_id);
+    else depsByTask.set(row.task_id, [row.depends_on_task_id]);
+  }
   for (const task of tasks) {
-    const deps = depStmt.all(task.id).map(r => r.depends_on_task_id);
-    task.depends_on = deps.length ? deps : null;
+    const deps = depsByTask.get(task.id);
+    task.depends_on = deps && deps.length ? deps : null;
   }
   return tasks;
 }

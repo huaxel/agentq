@@ -466,7 +466,7 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
       const model = params.get('model') || undefined;
       const util = provider
         ? dbModule.getProviderUtilization(db, provider, model)
-        : dbModule.getRateLimits(db).map(rl => dbModule.getProviderUtilization(db, rl.provider, rl.model || undefined)[0] || { metric: rl.metric, provider: rl.provider });
+        : dbModule.listUtilization(db);
       return sendJson(res, util);
     }
 
