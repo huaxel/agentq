@@ -477,6 +477,8 @@ gate**:
   on the task's `source`, so the sources agentq writes itself (`cli`, `mcp`,
   `agentq`) are reserved: `POST /api/tasks` rejects them with 400 and the MCP
   server always forces `mcp`, so no HTTP client can mint a locally-owned task.
+  The full creation contract, including the fields that route accepts and the
+  trust boundary it keeps, is in [Creating a task](#creating-a-task).
 - **The trust gate** (execution time, both backends) is what protects the
   machine: a job runs bare only if it was enqueued `--trusted`, or the worker
   passes `--sandbox`, `--cua`, or `--allow-untrusted`. An approved but untrusted job is
@@ -1233,6 +1235,75 @@ an origin, including when it sends no `Origin` at all. A malformed `Origin` —
 empty, `null`, or one carrying userinfo, a path, a query or a fragment — is
 denied rather than compared. Safe methods, and non-browser requests that send
 no fetch metadata, are unaffected.
+
+### Creating a task
+
+`POST /api/tasks` is the operator's enqueue over HTTP: the same act as
+`agentq enqueue` or the dashboard's create form, under the same `AUTH_TOKEN`.
+Authentication and reachability are unchanged — a bearer token when
+`AUTH_TOKEN` is set, a loopback bind without one — and no role, scope or user
+model is added. What the contract fixes is the body: a malformed request is
+refused instead of stored and discovered by a worker later. The body can still
+name `repo`, `executor` and the tier, which is exactly why the surface stays
+operator-only.
+
+The body is validated field by field, then the task is captured (a GitHub
+snapshot, only when one is needed) and inserted. Every shape is checked before
+either step, so a malformed body answers `400` naming the offending field
+without a capture and without a row. What only the store can see — that each
+`depends_on` id exists, and that the dependency graph stays acyclic — is
+checked inside the insert's own transaction, after the capture. A request
+refused because a `depends_on` id does not exist can therefore already have
+spent one capture; it still leaves no row behind.
+
+Accepted fields. Anything else — including columns the orchestrator owns — is
+refused:
+
+| Field | Shape | Notes |
+| --- | --- | --- |
+| `kind` | lowercase token | absent or `null` means `github_issue` when `issue_num` is given, and `prompt` otherwise; a kind that contradicts `issue_num` is refused. `github_issue`, `spec`, `prompt` and `feedback` are the known kinds; other tokens are stored as-is |
+| `status` | `pending` only | any other value would be a queue poison |
+| `priority` | integer | stored exactly; fractional, string and non-finite values are refused |
+| `max_attempts` | integer `1..100` | the claim path's own range |
+| `source` | short token | `cli`, `mcp` and `agentq` are reserved (`400`); omitted means `NULL` |
+| `repo` | path | stored as an absolute path; need not exist locally (the checkout is on the worker) |
+| `issue_num` | positive integer | required once the kind resolves to `github_issue`; refused with any other explicit kind |
+| `base_branch` | git branch name | git's own ref rules, so non-ASCII and a trailing `_` are accepted: no leading `-` (an option in the runner's argv), no `@` or `@{...}` reflog shorthand, not `HEAD`, and no `..`, space, control character, `~^:?*[\`, or ref component that is empty, starts with `.`, or ends with `.`/`.lock` |
+| `prompt` | string | required for `prompt`, `feedback` and `spec`; a pinned snapshot must validate and match `issue_num` |
+| `model`, `provider` | short token | `provider: ""` is the CLI's unattributed sentinel and is stored as `NULL` |
+| `executor` | path | stored as an absolute path; operator selection is preserved |
+| `routing_policy` | `{ "tier": "small"\|"medium"\|"big" }` or `null` | any other key is refused |
+| `callback_url` | absolute `http(s)` URL, at most 2048 characters | a host is required and credentials are refused, so no `file:`/`data:`/`javascript:` scheme can be stored. The runner POSTs a JSON summary of the run there once when the job finishes, with a 10 s timeout; a callback that fails is logged and does not fail the run |
+| `execution_policy` | `{ commit, author }` or `null` | `author` is exactly `{ name, email }`, both cleaned of NUL/invalid UTF-8 and bounded to 128 characters; an extra author key is refused rather than dropped. The commit mode and the email form are the store's own normaliser's rules |
+| `trust_level` | `agent`, `trusted_agent`, `untrusted` | an assertion by the caller under the shared token; `untrusted` forces `approval_required` |
+| `approval_required` | boolean or `0`/`1` | a string is refused rather than coerced |
+| `depends_on` | array of task ids (max 20) | existence and cycles are still checked inside the insert |
+
+Refused outright, because the orchestrator sets them: `id`, `approved_by`,
+`approved_at`, `claimed_by`, `claim_token`, `attempts`, `lease_expires_at`,
+`last_heartbeat_at`, `result`, `created_at`, `started_at`, `finished_at`,
+`task_input`. These were previously ignored, so a request could answer `201`
+while the value was silently dropped — `approved_by` in particular reads like an
+approval that never happened. Approval only ever happens through
+`POST /api/tasks/:id/approve`.
+
+Compatibility decisions worth knowing:
+
+- A GitHub task without `prompt` captures the issue snapshot at creation, and
+  needs `repo` to name an accessible directory on the server that runs the
+  capture. A supplied snapshot is never replaced by live content, and a snapshot
+  for another issue is refused before any capture runs.
+- `repo` and `executor` are stored as absolute paths, matching what the CLI
+  sends; a relative value is resolved against the server's working directory.
+- `null` for any optional field means "not set" and is accepted, which is what
+  `OrchestratorSource.enqueue` sends for the fields it does not use.
+- `kind` keeps the queue's long-standing shorthand: absent or `null` with a
+  positive `issue_num` is `github_issue`, otherwise it is `prompt`, the store's
+  default. An explicit kind that contradicts `issue_num` is refused, never
+  re-read as `github_issue`. `prompt` is required for `prompt`, `feedback` and
+  `spec`; a `spec` task without a pinned input cannot run.
+- The model, provider, executor and tier are recorded, not second-guessed: no
+  policy beyond the queue's own constraints is applied here.
 
 ### Claim proof
 

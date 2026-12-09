@@ -7,14 +7,13 @@
  */
 
 const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
 const dbModule = require('../../queue/db.js');
 const { classifyOutcome } = require('../../core/path-health.js');
 const DASHBOARD_HTML = require('./dashboard-html.js');
 const { fetchTaskInputAsync } = require('../../core/task-input.js');
+const { validateEnqueueInput } = require('./enqueue-input.js');
 
 // Global event bus for pushing state changes to connected SSE clients.
 const taskBus = new EventEmitter();
@@ -618,52 +617,37 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
 async function handleCreateTask(req, res, db, options = {}) {
   try {
     const body = await jsonObjectBody(req);
-    // Reserve agentq's own task sources. A locally-owned source lets a local
-    // worker claim an unapproved task and exempts it from the attempt cap, so
-    // an HTTP client must never be able to mint one through this route. Checked
-    // first so a rejected request cannot trigger a GitHub capture either.
-    if (dbModule.RESERVED_TASK_SOURCES.includes(body.source)) {
-      const err = new Error(`source '${body.source}' is reserved for agentq's own enqueues`);
-      err.statusCode = 400;
-      throw err;
-    }
-    if ((body.kind === 'github_issue' || body.issue_num != null)
-      && (body.prompt === undefined || body.prompt === null || body.prompt === '')) {
-      if (typeof body.repo !== 'string' || !body.repo.trim()
-        || !Number.isSafeInteger(body.issue_num) || body.issue_num <= 0) {
-        throw new Error('GitHub issue enqueue requires a repository path and positive issue number.');
-      }
-      const repo = path.resolve(body.repo);
-      try {
-        if (!fs.statSync(repo).isDirectory()) throw new Error();
-      } catch { throw new Error('Issue capture requires an accessible repository directory on the enqueueing server.'); }
+    // One validation pass, then one insert: the body is not trusted field by
+    // field. Every accepted field is named, typed and bounded in
+    // enqueue-input.js, unknown and orchestrator-owned fields are refused, and
+    // a reserved source (which would let a local worker claim an unapproved
+    // task) can never be minted here. Nothing is captured and nothing is
+    // inserted unless the whole request is valid.
+    const { task, capture } = validateEnqueueInput(body);
+    if (capture) {
       if (activeIssueCaptures >= MAX_ISSUE_CAPTURES) {
         sendError(res, 'Issue input capture is busy; retry enqueueing later.', 503);
         return;
       }
-      const capture = options.captureIssueInput || fetchTaskInputAsync;
+      const captureIssueInput = options.captureIssueInput || fetchTaskInputAsync;
       activeIssueCaptures++;
       try {
-        body.prompt = JSON.stringify(await capture(repo, body.issue_num));
-        body.repo = repo;
+        task.prompt = JSON.stringify(await captureIssueInput(capture.repo, capture.issue_num));
       } finally { activeIssueCaptures--; }
     }
-    // A supplied prompt must be a valid snapshot, not instructions silently
-    // discarded in favor of live GitHub content. createTask validates it.
-    // Enforce trust gate: untrusted tasks always require approval, full
-    // stop — approval can only happen after creation, via the dedicated
+    // Enforce trust gate: untrusted tasks always require approval, full stop —
+    // approval can only happen after creation, via the dedicated
     // POST /api/tasks/:id/approve endpoint (approveTask), which is the only
-    // code path that ever persists approved_by. A client-supplied
-    // `approved_by` field in the creation body is never stored (createTask's
-    // INSERT has no such column) and must not be trusted to skip the gate
-    // here either — otherwise any client could claim pre-approval for free.
-    if (body.trust_level === 'untrusted') {
-      body.approval_required = 1;
+    // code path that ever persists approved_by. A creation body cannot name
+    // approved_by at all (validateEnqueueInput refuses it), so no client can
+    // claim pre-approval for free.
+    if (task.trust_level === 'untrusted') {
+      task.approval_required = 1;
     }
-    const task = publicTask(dbModule.createTask(db, body));
-    broadcastSse('task-created', task);
+    const created = publicTask(dbModule.createTask(db, task));
+    broadcastSse('task-created', created);
     res.writeHead(201, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(task));
+    res.end(JSON.stringify(created));
   } catch (e) { sendError(res, e.message, e.statusCode || 400); }
 }
 

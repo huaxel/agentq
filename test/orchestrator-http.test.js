@@ -8,6 +8,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -426,25 +427,22 @@ test('POST /api/tasks forces approval for an untrusted task even without approva
   } finally { await closeServer({ server, db }); }
 });
 
-test('POST /api/tasks does not let a client bypass the trust gate by supplying its own approved_by', async () => {
+test('POST /api/tasks refuses a creation body that names the orchestrator-owned approved_by', async () => {
   const { server, db, port } = await makeTestServer();
   try {
-    // Real approval only ever happens via POST /:id/approve; a client-supplied
-    // approved_by in the creation body is never persisted and must not be
-    // trusted to skip approval_required either.
+    // Real approval only ever happens via POST /:id/approve. A creation body
+    // that names approved_by is refused outright rather than answered 201 with
+    // the value silently dropped: the request looks like an approval and the
+    // response must not.
     const res = await fetchJSON('/api/tasks', {
       port,
       method: 'POST',
       body: { kind: 'prompt', prompt: 'attacker-controlled issue text', trust_level: 'untrusted', approved_by: 'self-declared' },
     });
-    assert.equal(res.status, 201);
-    const dbMod = require('../src/queue/db.js');
-    const task = dbMod.getTask(db, res.data.id);
-    assert.equal(task.approval_required, 1, 'the client-supplied approved_by must not bypass the gate');
-    assert.equal(task.approved_by, null, 'approved_by is never persisted at creation time');
-
-    const claimed = dbMod.claimNextTask(db, 'worker-1', {});
-    assert.equal(claimed, null);
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /approved_by/);
+    assert.match(res.data.error, /orchestrator/);
+    assert.equal(require('../src/queue/db.js').listTasks(db).length, 0, 'nothing may be inserted');
   } finally { await closeServer({ server, db }); }
 });
 
@@ -1844,6 +1842,531 @@ test('an HTTP-created unapproved task is not claimable by a local worker', async
     } finally {
       await local.stop();
     }
+  } finally { await closeServer({ server, db }); }
+});
+
+// --- Creation input contract (POST /api/tasks) ---
+
+// Every body here must be refused before any side effect: no GitHub capture,
+// no row in the database. They are inert fixture values, not reproductions.
+const REFUSED_CREATION_BODIES = [
+  ['an unknown field', { kind: 'prompt', prompt: 'x', tickle: true }],
+  ['the orchestrator-owned id', { kind: 'prompt', prompt: 'x', id: 'chosen-by-client' }],
+  ['the orchestrator-owned claim_token', { kind: 'prompt', prompt: 'x', claim_token: 'proof' }],
+  ['the orchestrator-owned result', { kind: 'prompt', prompt: 'x', result: '{"status":"succeeded"}' }],
+  ['the orchestrator-owned created_at', { kind: 'prompt', prompt: 'x', created_at: '2020-01-01T00:00:00Z' }],
+  ['the orchestrator-owned task_input', { kind: 'prompt', prompt: 'x', task_input: {} }],
+  ['a numeric kind', { kind: 5, prompt: 'x' }],
+  ['a kind that is not a token', { kind: 'GitHub Issue', prompt: 'x' }],
+  ['a non-string prompt', { kind: 'prompt', prompt: 123 }],
+  ['a whitespace-only prompt', { kind: 'prompt', prompt: '   ' }],
+  ['a numeric repo', { kind: 'prompt', prompt: 'x', repo: 42 }],
+  ['an empty repo', { kind: 'prompt', prompt: 'x', repo: '' }],
+  ['an issue number as a string', { kind: 'github_issue', repo: '/tmp', issue_num: '7' }],
+  ['issue number zero', { kind: 'github_issue', repo: '/tmp', issue_num: 0 }],
+  ['a fractional issue number', { kind: 'github_issue', repo: '/tmp', issue_num: 1.5 }],
+  ['issue_num on a prompt task', { kind: 'prompt', prompt: 'x', issue_num: 7 }],
+  ['a github_issue task without an issue number', { kind: 'github_issue', repo: '/tmp' }],
+  ['a spec task without pinned input', { kind: 'spec' }],
+  ['a branch name that looks like an option', { kind: 'prompt', prompt: 'x', base_branch: '--force' }],
+  ['a branch name with a dot-dot range', { kind: 'prompt', prompt: 'x', base_branch: 'main..evil' }],
+  ['a branch name with whitespace', { kind: 'prompt', prompt: 'x', base_branch: 'main evil' }],
+  ['a non-string branch name', { kind: 'prompt', prompt: 'x', base_branch: 5 }],
+  ['a priority string', { kind: 'prompt', prompt: 'x', priority: 'high' }],
+  ['a fractional priority', { kind: 'prompt', prompt: 'x', priority: 1.5 }],
+  ['zero max attempts', { kind: 'prompt', prompt: 'x', max_attempts: 0 }],
+  ['too many max attempts', { kind: 'prompt', prompt: 'x', max_attempts: 101 }],
+  ['a string approval_required', { kind: 'prompt', prompt: 'x', approval_required: '1' }],
+  ['an out-of-range approval_required', { kind: 'prompt', prompt: 'x', approval_required: 2 }],
+  ['an unknown trust level', { kind: 'prompt', prompt: 'x', trust_level: 'trusted' }],
+  ['a reserved source', { kind: 'prompt', prompt: 'x', source: 'cli' }],
+  ['a source that is not a token', { kind: 'prompt', prompt: 'x', source: 'two words' }],
+  ['depends_on that is not an array', { kind: 'prompt', prompt: 'x', depends_on: 'task-1' }],
+  ['a blank depends_on entry', { kind: 'prompt', prompt: 'x', depends_on: [''] }],
+  ['an array routing_policy', { kind: 'prompt', prompt: 'x', routing_policy: [] }],
+  ['an unknown tier', { kind: 'prompt', prompt: 'x', routing_policy: { tier: 'huge' } }],
+  ['a routing_policy extra key', { kind: 'prompt', prompt: 'x', routing_policy: { tier: 'small', retries: 2 } }],
+  ['a string execution_policy', { kind: 'prompt', prompt: 'x', execution_policy: 'none' }],
+  ['an unknown commit mode', { kind: 'prompt', prompt: 'x', execution_policy: { commit: 'sometimes' } }],
+  ['a malformed commit author', { kind: 'prompt', prompt: 'x', execution_policy: { commit: 'none', author: { name: 'A', email: 'nope' } } }],
+  ['an author with a key nothing stores', { kind: 'prompt', prompt: 'x', execution_policy: { commit: 'none', author: { name: 'A', email: 'a@b.c', phone: '1' } } }],
+  ['an author that is not an object', { kind: 'prompt', prompt: 'x', execution_policy: { commit: 'none', author: 'A <a@b.c>' } }],
+  ['a file: callback URL', { kind: 'prompt', prompt: 'x', callback_url: 'file:///etc/passwd' }],
+  ['a javascript: callback URL', { kind: 'prompt', prompt: 'x', callback_url: 'javascript:alert(1)' }],
+  ['a callback URL with credentials', { kind: 'prompt', prompt: 'x', callback_url: 'http://user:pass@127.0.0.1:9/hook' }],
+  ['a relative callback URL', { kind: 'prompt', prompt: 'x', callback_url: 'not a url' }],
+  ['a numeric executor', { kind: 'prompt', prompt: 'x', executor: 7 }],
+  ['a numeric model', { kind: 'prompt', prompt: 'x', model: 7 }],
+  ['a numeric provider', { kind: 'prompt', prompt: 'x', provider: 7 }],
+  ['a creatable status other than pending', { kind: 'prompt', prompt: 'x', status: 'running' }],
+  ['a JSON object that is not a pinned snapshot', { kind: 'github_issue', issue_num: 7, prompt: '{"ticket":42}' }],
+];
+
+for (const [what, body] of REFUSED_CREATION_BODIES) {
+  test(`POST /api/tasks refuses ${what} before capture or insert`, async () => {
+    let captures = 0;
+    const { server, db, port } = await makeTestServer({
+      captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+    });
+    try {
+      const res = await fetchJSON('/api/tasks', { port, method: 'POST', body });
+      assert.equal(res.status, 400, `expected a refusal, got ${res.status}: ${res.body}`);
+      assert.equal(captures, 0, 'a refused request must not trigger a capture');
+      assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 0, 'a refused request must insert nothing');
+    } finally { await closeServer({ server, db }); }
+  });
+}
+
+test('POST /api/tasks names the accepted fields when it refuses an unknown one', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: { kind: 'prompt', prompt: 'x', tickle: true },
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /Unknown field 'tickle'/);
+    assert.match(res.data.error, /Accepted fields: kind, status, priority/);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a GitHub capture refuses a repository path that is a file, without capturing', async () => {
+  let captures = 0;
+  const { server, db, port, root } = await makeTestServer({
+    captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+  });
+  try {
+    const notADirectory = path.join(root, 'not-a-directory');
+    fs.writeFileSync(notADirectory, 'x');
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: { kind: 'github_issue', repo: notADirectory, issue_num: 7 },
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /accessible repository directory/);
+    assert.equal(captures, 0);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 0);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('the CLI orchestrator enqueue body, null optionals included, is accepted and stored as sent', async () => {
+  let captures = 0;
+  const { server, db, port, root } = await makeTestServer({
+    captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+  });
+  try {
+    // Mirrors OrchestratorSource.enqueue exactly: absolute repo, null for the
+    // optionals it does not set, and a legacy issue snapshot captured here.
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: {
+        kind: 'github_issue',
+        repo: root,
+        issue_num: 7,
+        base_branch: 'main',
+        model: 'auto',
+        provider: null,
+        routing_policy: { tier: 'small' },
+        execution_policy: { commit: 'agent', author: null },
+        prompt: null,
+        executor: null,
+        trust_level: 'trusted_agent',
+        approval_required: 0,
+      },
+    });
+    assert.equal(res.status, 201, res.body);
+    assert.equal(captures, 1);
+
+    const task = require('../src/queue/db.js').getTask(db, res.data.id);
+    assert.equal(task.kind, 'github_issue');
+    assert.equal(task.repo, root);
+    assert.equal(task.issue_num, 7);
+    assert.equal(task.base_branch, 'main');
+    assert.equal(task.model, 'auto');
+    assert.equal(task.provider, null);
+    assert.equal(task.executor, null);
+    assert.equal(task.trust_level, 'trusted_agent');
+    assert.equal(task.approval_required, 0);
+    assert.equal(task.source, null);
+    assert.deepEqual(JSON.parse(task.routing_policy), { tier: 'small' });
+    assert.deepEqual(JSON.parse(task.execution_policy), { commit: 'agent', author: null });
+    const pinned = JSON.parse(task.prompt);
+    assert.equal(pinned.ref, '7');
+    assert.match(pinned.sha256, /^[a-f0-9]{64}$/);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a CLI pinned snapshot for the same issue is accepted without capturing', async () => {
+  let captures = 0;
+  const { server, db, port, root } = await makeTestServer({
+    captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+  });
+  try {
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: {
+        kind: 'github_issue',
+        repo: root,
+        issue_num: 7,
+        prompt: JSON.stringify(snapshotForIssue(7)),
+        base_branch: null,
+        model: null,
+        provider: null,
+        routing_policy: null,
+        execution_policy: null,
+        executor: null,
+        trust_level: null,
+        approval_required: null,
+      },
+    });
+    assert.equal(res.status, 201, res.body);
+    assert.equal(captures, 0, 'a supplied snapshot is never replaced by live content');
+    const task = require('../src/queue/db.js').getTask(db, res.data.id);
+    assert.equal(JSON.parse(task.prompt).ref, '7');
+    assert.equal(task.trust_level, 'agent');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a supplied pinned snapshot for another issue is refused before any capture', async () => {
+  let captures = 0;
+  const { server, db, port, root } = await makeTestServer({
+    captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+  });
+  try {
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: {
+        kind: 'github_issue',
+        repo: root,
+        issue_num: 7,
+        prompt: JSON.stringify(snapshotForIssue(8)),
+      },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(captures, 0);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 0);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('ordinary metadata and task policy from an operator are preserved', async () => {
+  const { server, db, port, root } = await makeTestServer();
+  try {
+    const executor = path.join(root, 'executor.sh');
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: {
+        kind: 'prompt',
+        prompt: 'run the checks',
+        repo: root,
+        base_branch: 'feature/policy',
+        model: 'review-model',
+        provider: 'review-provider',
+        executor,
+        routing_policy: { tier: 'big' },
+        execution_policy: { commit: 'none', author: { name: 'Operator', email: 'operator@example.com' } },
+        callback_url: 'http://127.0.0.1:9/hook',
+        depends_on: [],
+        priority: 5,
+        max_attempts: 4,
+        status: 'pending',
+        source: 'api-test',
+        approval_required: true,
+        trust_level: 'agent',
+      },
+    });
+    assert.equal(res.status, 201, res.body);
+
+    const task = require('../src/queue/db.js').getTask(db, res.data.id);
+    assert.equal(task.prompt, 'run the checks');
+    assert.equal(task.repo, root);
+    assert.equal(task.base_branch, 'feature/policy');
+    assert.equal(task.model, 'review-model');
+    assert.equal(task.provider, 'review-provider');
+    assert.equal(task.executor, executor);
+    assert.deepEqual(JSON.parse(task.routing_policy), { tier: 'big' });
+    assert.deepEqual(JSON.parse(task.execution_policy), {
+      commit: 'none', author: { name: 'Operator', email: 'operator@example.com' },
+    });
+    assert.equal(task.callback_url, 'http://127.0.0.1:9/hook');
+    assert.equal(task.depends_on, '[]');
+    assert.equal(task.priority, 5);
+    assert.equal(task.max_attempts, 4);
+    assert.equal(task.source, 'api-test');
+    assert.equal(task.approval_required, 1);
+    assert.equal(task.status, 'pending');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('an empty prompt on a GitHub task still means "capture the issue"', async () => {
+  let captures = 0;
+  const { server, db, port, root } = await makeTestServer({
+    captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+  });
+  try {
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: { kind: 'github_issue', repo: root, issue_num: 7, prompt: '' },
+    });
+    assert.equal(res.status, 201, res.body);
+    assert.equal(captures, 1);
+    const task = require('../src/queue/db.js').getTask(db, res.data.id);
+    assert.equal(JSON.parse(task.prompt).ref, '7');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('the CLI empty-provider sentinel is accepted and stored as NULL', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    // attributePath() returns pathId '' for a model it cannot attribute, and
+    // OrchestratorSource sends that value as-is. Empty means "unattributed".
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: { kind: 'prompt', prompt: 'unattributed', model: 'test-model', provider: '' },
+    });
+    assert.equal(res.status, 201, res.body);
+    const task = require('../src/queue/db.js').getTask(db, res.data.id);
+    assert.equal(task.model, 'test-model');
+    assert.equal(task.provider, null);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a JSON-looking instruction stays plain text unless it is a pinned snapshot', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const res = await fetchJSON('/api/tasks', {
+      port,
+      method: 'POST',
+      body: { kind: 'prompt', prompt: '{"ticket":42}' },
+    });
+    assert.equal(res.status, 201, res.body);
+    assert.equal(require('../src/queue/db.js').getTask(db, res.data.id).prompt, '{"ticket":42}');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('issue_num without kind still means github_issue, and a conflicting kind is refused', async () => {
+  let captures = 0;
+  const { server, db, port, root } = await makeTestServer({
+    captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+  });
+  try {
+    const dbMod = require('../src/queue/db.js');
+
+    // The long-standing shorthand: no kind, a positive issue_num. The task is
+    // a github_issue and its snapshot is captured here.
+    const shorthand = await fetchJSON('/api/tasks', {
+      port, method: 'POST', body: { repo: root, issue_num: 7 },
+    });
+    assert.equal(shorthand.status, 201, shorthand.body);
+    assert.equal(shorthand.data.kind, 'github_issue');
+    assert.equal(captures, 1);
+    assert.equal(JSON.parse(dbMod.getTask(db, shorthand.data.id).prompt).ref, '7');
+
+    // An explicit null is the same "not supplied".
+    const nullKind = await fetchJSON('/api/tasks', {
+      port, method: 'POST', body: { kind: null, repo: root, issue_num: 8 },
+    });
+    assert.equal(nullKind.status, 201, nullKind.body);
+    assert.equal(nullKind.data.kind, 'github_issue');
+    assert.equal(captures, 2);
+    assert.equal(JSON.parse(dbMod.getTask(db, nullKind.data.id).prompt).ref, '8');
+
+    // The same shorthand with a pinned snapshot spends no capture at all.
+    const pinned = await fetchJSON('/api/tasks', {
+      port, method: 'POST', body: { repo: root, issue_num: 7, prompt: JSON.stringify(snapshotForIssue(7)) },
+    });
+    assert.equal(pinned.status, 201, pinned.body);
+    assert.equal(pinned.data.kind, 'github_issue');
+    assert.equal(captures, 2, 'a supplied snapshot is never replaced by live content');
+
+    // No issue_num and no kind is still the store's default.
+    const plain = await fetchJSON('/api/tasks', { port, method: 'POST', body: { prompt: 'plain' } });
+    assert.equal(plain.status, 201, plain.body);
+    assert.equal(plain.data.kind, 'prompt');
+
+    // An explicit kind that contradicts issue_num is refused, never re-read as
+    // github_issue: the caller named a kind and gets an answer about it.
+    for (const kind of ['prompt', 'spec', 'feedback']) {
+      const conflict = await fetchJSON('/api/tasks', {
+        port, method: 'POST', body: { kind, prompt: 'x', repo: root, issue_num: 9 },
+      });
+      assert.equal(conflict.status, 400, `${kind}: ${conflict.body}`);
+      assert.match(conflict.data.error, /issue_num/);
+    }
+    assert.equal(captures, 2, 'a refused request must not trigger a capture');
+    assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 4);
+  } finally { await closeServer({ server, db }); }
+});
+
+// The branch rule is git's own, plus the values git would read as something
+// other than the branch it names: a leading `-` is an option in `git worktree
+// add`'s argv, and `@`/`HEAD` name whatever is current, not a stored base.
+const ACCEPTED_BRANCH_NAMES = [
+  'main',
+  'feature/policy',
+  'release_2024',
+  'release_',
+  'fix/café-ñ',
+  'v1.2.3',
+  'topic/@scope',
+  'a.lockfoo',
+];
+
+const REFUSED_BRANCH_NAMES = [
+  '--force',
+  '-x',
+  '@',
+  '@{-1}',
+  'HEAD',
+  'main@{1}',
+  'main..evil',
+  'main.lock',
+  'main.',
+  '.hidden',
+  'a//b',
+  '/main',
+  'main/',
+  'main~1',
+  'main:ref',
+  'main?',
+  'main*',
+  'main[0]',
+  'main\\back',
+  'main evil',
+  'main\tname',
+];
+
+/** git's own verdict, the oracle the fixtures above are pinned to. */
+function gitAcceptsBranch(name) {
+  try {
+    execFileSync('git', ['check-ref-format', `refs/heads/${name}`], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The refusals that are this API's own, not git's: a leading `-` is an option
+ * in `git worktree add`'s argv, and `@`/`HEAD` name whatever is current rather
+ * than a stored base.
+ */
+function isExtraRefusal(name) {
+  return name.startsWith('-') || name === '@' || name === 'HEAD';
+}
+
+test('base_branch accepts ordinary operator branches, unicode and a trailing underscore included', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    for (const name of ACCEPTED_BRANCH_NAMES) {
+      const res = await fetchJSON('/api/tasks', {
+        port, method: 'POST', body: { kind: 'prompt', prompt: 'x', base_branch: name },
+      });
+      assert.equal(res.status, 201, `'${name}': ${res.body}`);
+      assert.equal(require('../src/queue/db.js').getTask(db, res.data.id).base_branch, name);
+    }
+  } finally { await closeServer({ server, db }); }
+});
+
+test('base_branch refuses what git cannot check out and what it would read as another target', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    for (const name of REFUSED_BRANCH_NAMES) {
+      const res = await fetchJSON('/api/tasks', {
+        port, method: 'POST', body: { kind: 'prompt', prompt: 'x', base_branch: name },
+      });
+      assert.equal(res.status, 400, `'${name}' must be refused, got ${res.status}: ${res.body}`);
+      assert.match(res.data.error, /base_branch/);
+    }
+    assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 0);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('the base_branch rule matches git check-ref-format on every fixture', async (t) => {
+  // The API's rule is git's own plus `-`/`@`/`HEAD`; comparing verdicts one by
+  // one is what keeps the hand-written validator honest.
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' });
+  } catch {
+    t.skip('git is not installed');
+    return;
+  }
+  const { server, db, port } = await makeTestServer();
+  try {
+    for (const name of [...ACCEPTED_BRANCH_NAMES, ...REFUSED_BRANCH_NAMES]) {
+      const res = await fetchJSON('/api/tasks', {
+        port, method: 'POST', body: { kind: 'prompt', prompt: 'x', base_branch: name },
+      });
+      const accepted = res.status === 201;
+      const expected = isExtraRefusal(name) ? false : gitAcceptsBranch(name);
+      assert.equal(accepted, expected,
+        `'${name}': API ${accepted ? 'accepted' : 'refused'}, git ${gitAcceptsBranch(name) ? 'accepts' : 'refuses'}`);
+    }
+    assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count,
+      ACCEPTED_BRANCH_NAMES.length);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('an execution_policy author is exactly name and email, cleaned before it is normalised', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const created = await fetchJSON('/api/tasks', {
+      port, method: 'POST',
+      body: {
+        kind: 'prompt', prompt: 'x',
+        execution_policy: { commit: 'none', author: { name: '  Operator  ', email: ' operator@example.com ' } },
+      },
+    });
+    assert.equal(created.status, 201, created.body);
+    assert.deepEqual(JSON.parse(dbMod.getTask(db, created.data.id).execution_policy), {
+      commit: 'none', author: { name: 'Operator', email: 'operator@example.com' },
+    });
+
+    // An author carrying anything else is refused rather than stored with the
+    // extra key silently dropped.
+    const extra = await fetchJSON('/api/tasks', {
+      port, method: 'POST',
+      body: { kind: 'prompt', prompt: 'x', execution_policy: { commit: 'none', author: { name: 'A', email: 'a@b.c', phone: '1' } } },
+    });
+    assert.equal(extra.status, 400);
+    assert.match(extra.data.error, /execution_policy\.author/);
+    assert.match(extra.data.error, /phone/);
+
+    const wrongShape = await fetchJSON('/api/tasks', {
+      port, method: 'POST',
+      body: { kind: 'prompt', prompt: 'x', execution_policy: { commit: 'none', author: 'A <a@b.c>' } },
+    });
+    assert.equal(wrongShape.status, 400);
+    assert.match(wrongShape.data.error, /execution_policy\.author/);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 1);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a missing dependency is refused inside the insert, after the capture it cannot refund', async () => {
+  let captures = 0;
+  const { server, db, port, root } = await makeTestServer({
+    captureIssueInput: async (_repo, number) => { captures++; return snapshotForIssue(number); },
+  });
+  try {
+    // Shape validation is complete before the capture; the dependency check is
+    // part of the insert transaction, so this request captures and still
+    // inserts nothing. The documented contract says so.
+    const res = await fetchJSON('/api/tasks', {
+      port, method: 'POST',
+      body: { kind: 'github_issue', repo: root, issue_num: 7, depends_on: ['no-such-task'] },
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /Dependency task no-such-task not found/);
+    assert.equal(captures, 1, 'the capture ran before the insert refused the request');
+    assert.equal(db.prepare('SELECT count(*) AS count FROM tasks').get().count, 0);
   } finally { await closeServer({ server, db }); }
 });
 
