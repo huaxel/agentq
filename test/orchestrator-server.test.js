@@ -16,17 +16,25 @@
  * only on a loopback ephemeral port. The refusal case opens no socket at all:
  * it injects a recording server, so a regression that constructs a server or
  * reaches listen is visible directly instead of being inferred from a port.
+ *
+ * The last section claims over that same real listener: it pins which routing
+ * inputs `main`'s resolver is built from (the candidate's stored tier, and the
+ * track records read against the recommendation's own runnables), because a
+ * handler test that calls createServer directly cannot see the resolver `main`
+ * installs.
  */
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 
 const { main, createServer } = require('../src/interfaces/http/server.js');
-const { openDb, createTask, getTask } = require('../src/queue/db.js');
+const { openDb, createTask, getTask, addReview } = require('../src/queue/db.js');
+const { writeRoutingFixture, CHEAP_MODEL, STRONG_MODEL, UNSCORED_MODEL, FRESH } = require('./helpers/routing-fixture.js');
 
 // --- Fixtures ---
 
@@ -273,5 +281,214 @@ test('shutdown clears the recovery timer, closes the listener and the DB, and ex
     assert.deepEqual(h.timers.cleared, [timerId]);
   } finally {
     await release(h);
+  }
+});
+
+// --- Routing inputs on a real claim ---
+//
+// These go through main()'s seam instead of createServer directly, because the
+// resolver is built inside main: the tier comes from the candidate row and the
+// track records come from the queue the server owns. A handler test cannot
+// observe either input.
+
+/**
+ * The model key the unlock fixture declares for its unscored runnable. It is
+ * deliberately NOT what the id derives (`gpt-5-6-sol`), so a record resolved
+ * against any other runnables file is filed under the derived key and unlocks
+ * nothing.
+ */
+const REVIEWED_KEY = 'codex-sol-reviewed';
+
+/**
+ * A routing fixture home for main() to boot against. AGENTQ_HOME is the temp
+ * dir, so the server resolves the fixture's runnables, ROI scores, setup and
+ * quota instead of the operator's. Config layering is the real one: a null
+ * `--config` means the method defaults merged with `<home>/config/roi.config.json`,
+ * and routing reads that same effective config.
+ */
+function routingHome(t, options = {}) {
+  const fixture = writeRoutingFixture(options);
+  const previousHome = process.env.AGENTQ_HOME;
+  process.env.AGENTQ_HOME = fixture.root;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.AGENTQ_HOME;
+    else process.env.AGENTQ_HOME = previousHome;
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  });
+  return { ...fixture, dbPath: path.join(fixture.root, 'data', 'orchestrator.sqlite') };
+}
+
+/**
+ * Boot through the seam and claim over the wire. Only the timer, the signals
+ * and exit are faked: the DB, the listener, the handler, `claimNextTask` and
+ * the resolver are the production ones, on a loopback ephemeral port.
+ */
+async function boot(t, fixture) {
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'error', () => {});
+  const h = harness({ env: {} });
+  main(['--port', '0', '--db', fixture.dbPath, '--quota', fixture.quotaPath], h.control);
+  assert.deepEqual(h.exitCodes, [], 'startup must not fail before the listen step');
+  const [server] = h.created;
+  await listening(server);
+  return { h, db: h.opened[0], port: server.address().port };
+}
+
+/**
+ * POST /api/tasks/next on the loopback listener: claiming mutates the queue,
+ * so the endpoint is POST-only and the request is bodyless. `agent: false`
+ * keeps the socket out of the global keep-alive pool, so teardown never waits
+ * on it.
+ */
+function claim(port) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path: '/api/tasks/next', method: 'POST', agent: false },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, task: body ? JSON.parse(body) : null }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function autoTask(db, { tier, priority, prompt }) {
+  return createTask(db, {
+    kind: 'prompt',
+    prompt,
+    model: 'auto',
+    priority,
+    routing_policy: tier ? { tier } : null,
+  });
+}
+
+test('an auto claim routes each candidate at its own stored tier inside one cache epoch', async (t) => {
+  const fixture = routingHome(t);
+  // One frozen clock for the whole case: every claim below observes the same
+  // Date.now(), so they all share a single resolver cache epoch. A decision
+  // cached per epoch rather than per tier answers the second claim with the
+  // first claim's model, which is the regression this pins.
+  t.mock.timers.enable({ apis: ['Date'], now: fixture.now });
+  let h = null;
+  try {
+    const booted = await boot(t, fixture);
+    h = booted.h;
+    const { db, port } = booted;
+
+    autoTask(db, { tier: 'small', priority: 3, prompt: 'small work' });
+    autoTask(db, { tier: 'big', priority: 2, prompt: 'big work' });
+    autoTask(db, { tier: 'small', priority: 1, prompt: 'small work again' });
+
+    const first = await claim(port);
+    assert.equal(first.status, 200);
+    assert.deepEqual(JSON.parse(first.task.routing_policy), { tier: 'small' });
+    assert.equal(first.task.model, CHEAP_MODEL, 'the small-tier candidate routes at small');
+    assert.equal(first.task.provider, 'mistral');
+
+    const second = await claim(port);
+    assert.equal(second.status, 200);
+    assert.deepEqual(JSON.parse(second.task.routing_policy), { tier: 'big' });
+    assert.equal(second.task.model, STRONG_MODEL,
+      'the big-tier candidate routes at big instead of reusing the cached small decision');
+    assert.equal(second.task.provider, 'codex');
+
+    const third = await claim(port);
+    assert.equal(third.task.model, CHEAP_MODEL, 'the small decision is still its own after a big claim');
+    assert.equal(third.task.provider, 'mistral');
+
+    assert.equal(Date.now(), fixture.now, 'all three claims shared one cache epoch');
+
+    const fourth = await claim(port);
+    assert.equal(fourth.status, 204, 'nothing is left to claim');
+    assert.equal(fourth.task, null);
+  } finally {
+    if (h) await release(h);
+  }
+});
+
+test('an auto claim routes to a model its reviews unlocked, read from the recommendation\'s runnables', async (t) => {
+  // No ROI rows at all: every runnable is unscored, so nothing is eligible
+  // until a track record qualifies. The runnable declares a model key its id
+  // does not derive, so records read against a different runnables file could
+  // not match it: the claim only succeeds when the records are resolved with
+  // the same runnables the recommendation ranks.
+  const fixture = routingHome(t, { roi: { generatedAt: FRESH, models: [] } });
+  fs.writeFileSync(fixture.runnablesPath, JSON.stringify({
+    schemaVersion: 1,
+    runnables: [{ id: UNSCORED_MODEL, path: 'codex', modelKey: REVIEWED_KEY, harness: 'pi' }],
+  }));
+  let h = null;
+  try {
+    const booted = await boot(t, fixture);
+    h = booted.h;
+    const { db, port } = booted;
+
+    // Ten accepted verdicts: n >= minReviews (5) and the Wilson lower bound
+    // (0.722) >= minLowerBound (0.7), so the record qualifies.
+    for (let i = 0; i < 10; i += 1) {
+      addReview(db, { model: UNSCORED_MODEL, tier: 'medium', verdict: 'accepted' });
+    }
+    autoTask(db, { priority: 1, prompt: 'unlocked work' });
+
+    const claimed = await claim(port);
+    assert.equal(claimed.status, 200, 'its reviews make an unscored model claimable');
+    assert.equal(claimed.task.model, UNSCORED_MODEL);
+    assert.equal(claimed.task.provider, 'codex');
+  } finally {
+    if (h) await release(h);
+  }
+});
+
+test('an unscored model with no reviews stays unclaimable over HTTP', async (t) => {
+  const fixture = routingHome(t, { roi: { generatedAt: FRESH, models: [] } });
+  let h = null;
+  try {
+    const booted = await boot(t, fixture);
+    h = booted.h;
+    const { db, port } = booted;
+
+    const task = autoTask(db, { priority: 1, prompt: 'unscored work' });
+
+    const claimed = await claim(port);
+    assert.equal(claimed.status, 204, 'no eligible model means no claim, not a silent fallback');
+    assert.equal(claimed.task, null);
+    assert.equal(getTask(db, task.id).status, 'pending', 'the refused candidate is left untouched');
+  } finally {
+    if (h) await release(h);
+  }
+});
+
+test('an explicit model claim is kept as queued, whatever tier the task carries', async (t) => {
+  const fixture = routingHome(t);
+  let h = null;
+  try {
+    const booted = await boot(t, fixture);
+    h = booted.h;
+    const { db, port } = booted;
+
+    // The stored tier is the one whose auto decision is the OTHER model, so a
+    // resolver that routed by tier alone would replace the named model.
+    const explicit = createTask(db, {
+      kind: 'prompt',
+      prompt: 'explicit work',
+      model: STRONG_MODEL,
+      priority: 5,
+      routing_policy: { tier: 'small' },
+    });
+    autoTask(db, { tier: 'small', priority: 1, prompt: 'auto work' });
+
+    const claimed = await claim(port);
+    assert.equal(claimed.task.id, explicit.id);
+    assert.equal(claimed.task.model, STRONG_MODEL, 'routing never replaces a model the task names');
+
+    const auto = await claim(port);
+    assert.equal(auto.task.model, CHEAP_MODEL, 'the explicit claim leaves tier routing intact');
+    assert.equal(auto.task.provider, 'mistral');
+  } finally {
+    if (h) await release(h);
   }
 });

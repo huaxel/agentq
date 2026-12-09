@@ -24,9 +24,10 @@ const path = require('node:path');
 const { openDb, initSchema } = require('../../queue/db.js');
 const dbModule = require('../../queue/db.js');
 const { loadConfig } = require('../../lib/model-picker.js');
-const { resolveAutoModel: resolveAutoModelFor } = require('../../core/auto-model.js');
-const { getCapacity } = require('../../core/snapshot.js');
+const { resolveAutoModel: resolveAutoModelFor, storedTier, DEFAULT_TIER } = require('../../core/auto-model.js');
+const { getCapacity, resolvePaths } = require('../../core/snapshot.js');
 const { loadPathHealth } = require('../../queue/path-health.js');
+const { loadTrackRecords } = require('../../queue/track-records.js');
 const { homeDataPath } = require('../../lib/home.js');
 const { handleRequest, memoizeWithTtl, broadcastSse, closeSseClients } = require('./routes.js');
 const DASHBOARD_HTML = require('./dashboard-html.js');
@@ -170,15 +171,42 @@ function main(argv, control = {}) {
   // server is long-running. Cache the decision for a short window: a single
   // claim can call resolveAutoModel once per pending 'auto' task, and each
   // call is a set of synchronous reads that would otherwise block the event
-  // loop redundantly for every candidate past the first. Path health rides
-  // the same cache window, so a failure streak demotes a path within seconds.
-  const resolveAutoCached = memoizeWithTtl(
-    () => resolveAutoModelFor('auto', { quotaPath: opts.quota, config, pathHealth: loadPathHealth(db) }),
-    1000,
-  );
+  // loop redundantly for every candidate past the first. Path health and track
+  // records ride the same cache window, so a failure streak demotes a path
+  // within seconds and a fresh verdict counts within seconds.
+  //
+  // The window is per tier, never per process: the tier selects the candidate
+  // ladder, so one decision must not answer a claim made at another tier. The
+  // map is bounded by the tier set itself (a stored tier is a closed enum).
+  const { runnablesPath } = resolvePaths({});
+  const autoDecisions = new Map();
+  const resolveAutoCached = (tier) => {
+    let decision = autoDecisions.get(tier);
+    if (!decision) {
+      decision = memoizeWithTtl(
+        () => resolveAutoModelFor('auto', {
+          tier,
+          quotaPath: opts.quota,
+          // The ranker and the track records must read the same runnables, or
+          // a review filed under a model key the ranker does not use could
+          // never apply to the model it is about.
+          runnablesPath,
+          config,
+          pathHealth: loadPathHealth(db),
+          trackRecords: loadTrackRecords(db, { runnablesPath }),
+        }),
+        1000,
+      );
+      autoDecisions.set(tier, decision);
+    }
+    return decision();
+  };
+  // A task enqueued with a tier routes at that tier; one without routes at the
+  // default, exactly as the local claim paths resolve it. An explicit model is
+  // not routed at all.
   const resolveAutoModel = config
-    ? (storedModel) => (storedModel === 'auto'
-      ? resolveAutoCached()
+    ? (storedModel, candidate) => (storedModel === 'auto'
+      ? resolveAutoCached(storedTier(candidate) ?? DEFAULT_TIER)
       : resolveAutoModelFor(storedModel, { config }))
     : null;
 
