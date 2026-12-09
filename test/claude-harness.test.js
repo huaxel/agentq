@@ -98,14 +98,33 @@ function makeGitRepo(root) {
   return repo;
 }
 
+/** A linked worktree with its own disposable branch, as agentq hands one over. */
+function addLinkedWorktree(repo, name = 'fixture-worktree', branch = name) {
+  const worktree = path.join(path.dirname(repo), name);
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-b', branch, worktree, 'master'], { stdio: 'ignore' });
+  return worktree;
+}
+
 /**
  * Fake `claude` on PATH: records argv/stdin/cwd, prints one JSON result object
- * in the shape `claude -p --output-format json` produces.
+ * in the shape `claude -p --output-format json` produces. With `commits`, it
+ * also commits that many files in its cwd first — the way a model that ignores
+ * no-commit mode would — so the wrapper's commit measurement is exercised on
+ * fixture git data instead of a real run.
  */
-function writeFakeClaude(root, { exit = 0, result = 'Implemented the issue.', isError = false, stdout = null } = {}) {
+function writeFakeClaude(root, { exit = 0, result = 'Implemented the issue.', isError = false, stdout = null, commits = 0 } = {}) {
   const dir = path.join(root, 'bin');
   fs.mkdirSync(dir, { recursive: true });
   const record = path.join(root, 'claude-call.json');
+  const commitStep = commits > 0
+    ? `const { execFileSync } = require('node:child_process');
+for (let i = 1; i <= ${commits}; i += 1) {
+  fs.writeFileSync('agent-' + i + '.txt', 'agent work\\n');
+  execFileSync('git', ['add', 'agent-' + i + '.txt'], { stdio: 'ignore' });
+  execFileSync('git', ['commit', '-qm', 'agent commit ' + i], { stdio: 'ignore' });
+}
+`
+    : '';
   fs.writeFileSync(path.join(dir, 'claude'), `#!${process.execPath}
 const fs = require('node:fs');
 const stdin = fs.readFileSync(0, 'utf8');
@@ -116,7 +135,7 @@ fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({
   worktree: process.env.AGENTQ_WORKTREE ?? null,
   maxTurns: process.env.AGENTQ_MAX_TURNS ?? null,
 }));
-if (${JSON.stringify(stdout)} !== null) {
+${commitStep}if (${JSON.stringify(stdout)} !== null) {
   process.stdout.write(${JSON.stringify(stdout)});
   process.exit(${exit});
 }
@@ -258,6 +277,82 @@ test('claude-task.sh writes the session, usage and stop sentinel to AGENTQ_RESUL
   const call = fake.read();
   assert.equal(fs.realpathSync(call.cwd), fs.realpathSync(worktree));
   assert.ok(!call.argv.includes('--max-turns'), 'no --max-turns without AGENTQ_MAX_TURNS');
+});
+
+/**
+ * No-commit mode: the wrapper measures the agent's commits in the worktree, and
+ * that measurement has to be taken BEFORE the result file is published. Copying
+ * it into the result only after the writer ran records null, so the queue never
+ * learns the agent committed. Fixture git data only — the fake Claude commits in
+ * a disposable linked worktree, never in this repository.
+ */
+function runNoCommitMode(root, { worktree, commits = 0 }) {
+  const resultPath = path.join(root, 'result.json');
+  const fake = writeFakeClaude(root, { commits });
+  const snapshot = taskInputForIssue(42, 'fixture body');
+  const result = runScript(['42', CLAUDE_MODEL, '--agentq-pinned-input'], {
+    PATH: `${fake.dir}${path.delimiter}${process.env.PATH}`,
+    AGENTQ_PINNED_INPUT: '1',
+    AGENTQ_INPUT_SHA256: snapshot.sha256,
+    AGENTQ_WORKTREE: worktree,
+    BASE_BRANCH: 'master',
+    AGENTQ_COMMIT_MODE: 'none',
+    AGENTQ_RESULT: resultPath,
+  }, { cwd: path.join(root, 'repo'), input: JSON.stringify(snapshot) });
+  return { fake, result, resultPath };
+}
+
+test('claude-task.sh publishes the unexpected-commit count it measured in no-commit mode', () => {
+  const root = tmpdir();
+  const repo = makeGitRepo(root);
+  const worktree = addLinkedWorktree(repo, 'fixture-worktree', 'claude/issue-42');
+  const { result, resultPath } = runNoCommitMode(root, { worktree, commits: 1 });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WARNING: the agent committed 1 commit\(s\) despite no-commit mode/);
+  // The working-tree diagnostic still replaces the BASE..HEAD log.
+  assert.match(result.stdout, /uncommitted changes in working tree \(no-commit mode\)/);
+  assert.doesNotMatch(result.stdout, /commits \+ diff/);
+  const written = readResultFile(resultPath);
+  assert.equal(written.ok, true, written.detail);
+  assert.equal(written.value.unexpectedCommits, 1, 'the measured count must reach the result file');
+});
+
+test('claude-task.sh leaves the unexpected-commit count null when no-commit mode committed nothing', () => {
+  const root = tmpdir();
+  const repo = makeGitRepo(root);
+  const worktree = addLinkedWorktree(repo, 'fixture-worktree', 'claude/issue-42');
+  const { fake, result, resultPath } = runNoCommitMode(root, { worktree, commits: 0 });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fake.read().cwd, 'the run reached the model');
+  assert.doesNotMatch(result.stderr, /WARNING: the agent committed/);
+  const written = readResultFile(resultPath);
+  assert.equal(written.ok, true, written.detail);
+  assert.equal(written.value.unexpectedCommits, null, 'a zero count is recorded as null, not 0');
+});
+
+test('claude-task.sh counts only commits made during the run, not pre-existing ones', () => {
+  const root = tmpdir();
+  const repo = makeGitRepo(root);
+  // A reusable worktree can already be ahead of BASE from an earlier run; those
+  // commits are not this run's, so the count must start at the prepared HEAD.
+  const worktree = addLinkedWorktree(repo, 'reused-worktree', 'claude/reused');
+  fs.writeFileSync(path.join(worktree, 'earlier.txt'), 'earlier work\n');
+  execFileSync('git', ['-C', worktree, 'add', 'earlier.txt'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', worktree, 'commit', '-qm', 'earlier run'], { stdio: 'ignore' });
+  assert.equal(
+    execFileSync('git', ['-C', worktree, 'rev-list', '--count', 'master..HEAD'], { encoding: 'utf8' }).trim(),
+    '1',
+    'the fixture worktree starts one commit ahead of BASE',
+  );
+
+  const { result, resultPath } = runNoCommitMode(root, { worktree, commits: 1 });
+
+  assert.equal(result.status, 0, result.stderr);
+  const written = readResultFile(resultPath);
+  assert.equal(written.ok, true, written.detail);
+  assert.equal(written.value.unexpectedCommits, 1, 'the pre-existing commit is not the agent\'s');
 });
 
 test('claude-task.sh keeps pi-task.sh argument and pinned-input contract', () => {

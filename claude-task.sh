@@ -101,6 +101,10 @@ if [ -z "${AGENTQ_WORKTREE:-}" ]; then
 else
   echo "▶ reusing agentq-managed worktree"
 fi
+# The starting commit of THIS run, captured before the agent touches the tree. A
+# reused worktree can already be ahead of BASE, and those earlier commits are not
+# the agent's, so the no-commit count must not be measured from BASE alone.
+START_HEAD="$(git -C "$wt" rev-parse --verify HEAD 2>/dev/null || true)"
 
 # Commit policy from the queue (AGENTQ_COMMIT_MODE=agent|none; unset means agent).
 # In none mode the agent must not commit: the reviewer commits under their own
@@ -113,7 +117,8 @@ if [ "$COMMIT_MODE" = none ]; then
 else
   COMMIT_LINE="Make focused commits on this branch as you go."
 fi
-# Commits the agent made in none mode, counted after the run (empty = none).
+# Commits the agent made in none mode, measured after the run and before the
+# result file is written (empty = none, which the writer records as null).
 UNEXPECTED_COMMITS=""
 
 if [ "$input_source" = github ]; then
@@ -219,6 +224,20 @@ set -e
 if [ -s "$ERR_FILE" ]; then cat "$ERR_FILE" >&2; fi
 echo "▶ claude exit code: ${code}   ($([ "$code" -eq 0 ] && echo SUCCESS || echo FAILED/aborted))"
 
+# A commit in no-commit mode is measured HERE, before the result file exists:
+# the count is one of the result's fields, so a measurement taken after the
+# writer ran could never reach it and agentq would read the run as clean. The
+# baseline is the commit this run started from, so earlier commits on a reused
+# worktree stay out of the count; BASE is the fallback when there is no HEAD.
+if [ "$COMMIT_MODE" = none ]; then
+  COMMIT_BASE="${START_HEAD:-$BASE}"
+  UNEXPECTED_COMMITS="$(git -C "$wt" rev-list --count "${COMMIT_BASE}..HEAD" 2>/dev/null || echo 0)"
+  case "$UNEXPECTED_COMMITS" in ''|*[!0-9]*) UNEXPECTED_COMMITS=0 ;; esac
+  if [ "$UNEXPECTED_COMMITS" -gt 0 ]; then
+    echo "▶ WARNING: the agent committed ${UNEXPECTED_COMMITS} commit(s) despite no-commit mode; they are recorded in the result file." >&2
+  fi
+fi
+
 # The result is one JSON object (--output-format json). This block prints the
 # human summary and writes the machine-readable AGENTQ_RESULT file agentq reads:
 # session, normalized usage, and the stop sentinel found in the assistant text.
@@ -317,11 +336,6 @@ if [ "$COMMIT_MODE" = none ]; then
   echo "▶ uncommitted changes in working tree (no-commit mode):"
   git -C "$wt" status --short || true
   git -C "$wt" --no-pager diff --stat || true
-  UNEXPECTED_COMMITS="$(git -C "$wt" rev-list --count "${BASE}..HEAD" 2>/dev/null || echo 0)"
-  case "$UNEXPECTED_COMMITS" in ''|*[!0-9]*) UNEXPECTED_COMMITS=0 ;; esac
-  if [ "$UNEXPECTED_COMMITS" -gt 0 ]; then
-    echo "▶ WARNING: the agent committed ${UNEXPECTED_COMMITS} commit(s) despite no-commit mode; they are recorded in the result file." >&2
-  fi
 else
 echo "▶ commits + diff on ${branch}:"
 git -C "$wt" --no-pager log  --oneline "${BASE}..HEAD" || true
