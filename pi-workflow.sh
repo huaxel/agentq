@@ -52,6 +52,18 @@ if [ -n "$WORKFLOW_NAME" ]; then
     ..|.|*/*|*..*) echo "pi-workflow.sh: invalid workflow name: $WORKFLOW_NAME" >&2; exit 1;;
   esac
 fi
+# Standalone mode names a GitHub issue, and the issue number also becomes the
+# branch slug and worktree path below. Validate it BEFORE any of that and before
+# spending a gh call: a spec is queued (pinned stdin), never fetched by number.
+if [ "${AGENTQ_PINNED_INPUT:-}" != 1 ] && [ -z "${AGENTQ_JOB_ID:-}" ]; then
+  case "$ISSUE" in
+    ''|*[!0-9]*) echo "pi-workflow.sh standalone mode needs a positive issue number, got '${ISSUE}'." >&2; exit 2 ;;
+  esac
+  case "$ISSUE" in
+    *[1-9]*) : ;;
+    *) echo "pi-workflow.sh standalone mode needs a positive issue number, got '${ISSUE}'." >&2; exit 2 ;;
+  esac
+fi
 BASE="${BASE_BRANCH:-$(git symbolic-ref --short HEAD)}"
 
 root="$(git rev-parse --show-toplevel)"

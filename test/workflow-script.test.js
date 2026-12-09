@@ -16,8 +16,19 @@ const { spawnSync } = require('node:child_process');
 const ROOT = path.join(__dirname, '..');
 const SCRIPT = fs.readFileSync(path.join(ROOT, 'pi-workflow.sh'), 'utf8');
 
-function runWrapper(name, args) {
-  return spawnSync('bash', [path.join(ROOT, name), ...args], { encoding: 'utf8', timeout: 15_000 });
+// The wrappers are only standalone when the parent is not running them as a
+// queued job: a leaked AGENTQ_PINNED_INPUT/AGENTQ_JOB_ID would take the pinned
+// or queued branch and silently skip the standalone issue validation.
+const STANDALONE_ENV = { ...process.env };
+delete STANDALONE_ENV.AGENTQ_PINNED_INPUT;
+delete STANDALONE_ENV.AGENTQ_JOB_ID;
+
+function runWrapper(name, args, options = {}) {
+  return spawnSync('bash', [path.join(ROOT, name), ...args], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    ...options,
+  });
 }
 
 test('pi-workflow.sh JSON-encodes issue text for JS embedding, not @Q', () => {
@@ -42,7 +53,7 @@ test('pi-workflow.sh JSON-encodes the issue title in the generated meta', () => 
   assert.ok(SCRIPT.includes("'Implement GitHub issue #${ISSUE}: ' + ${TITLE_JS}"));
 });
 
-for (const wrapper of ['pi-task.sh', 'claude-task.sh']) {
+for (const wrapper of ['pi-task.sh', 'claude-task.sh', 'pi-workflow.sh']) {
   test(`${wrapper} validates the standalone issue number before calling gh`, (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-standalone-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -53,10 +64,8 @@ for (const wrapper of ['pi-task.sh', 'claude-task.sh']) {
     fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\ntouch ${JSON.stringify(called)}\nexit 99\n`, { mode: 0o755 });
 
     for (const subject of ['not-a-number', '0', '-5', '12abc']) {
-      const result = spawnSync('bash', [path.join(ROOT, wrapper), subject, 'test/model'], {
-        encoding: 'utf8',
-        timeout: 15_000,
-        env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+      const result = runWrapper(wrapper, [subject, 'test/model'], {
+        env: { ...STANDALONE_ENV, PATH: `${bin}${path.delimiter}${STANDALONE_ENV.PATH}` },
       });
       assert.equal(result.status, 2, `${wrapper} ${subject}: ${result.stderr}`);
       assert.match(result.stderr, /standalone mode needs a positive issue number/);
@@ -64,6 +73,39 @@ for (const wrapper of ['pi-task.sh', 'claude-task.sh']) {
     }
   });
 }
+
+test('pi-workflow.sh passes a valid standalone issue number through to gh', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-workflow-standalone-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  const called = path.join(dir, 'gh-called');
+  // 99 is distinguishable from the validation's 2.
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\ntouch ${JSON.stringify(called)}\nexit 99\n`, { mode: 0o755 });
+
+  // gh is reached only after BASE/root are computed (a repo is required), and
+  // the worktree is created afterwards, so a throwaway repo keeps the real
+  // checkout untouched.
+  const repo = path.join(dir, 'repo');
+  const tmp = path.join(dir, 'tmp');
+  fs.mkdirSync(repo);
+  fs.mkdirSync(tmp);
+  const init = spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+
+  const result = runWrapper('pi-workflow.sh', ['42', 'test/model'], {
+    cwd: repo,
+    env: {
+      ...STANDALONE_ENV,
+      PATH: `${bin}${path.delimiter}${STANDALONE_ENV.PATH}`,
+      TMPDIR: tmp,
+    },
+  });
+  assert.equal(fs.existsSync(called), true, `gh was never called: ${result.stderr}`);
+  assert.doesNotMatch(result.stderr, /standalone mode needs a positive issue number/);
+  // It is the gh failure (99) that ended the run, not a validation refusal.
+  assert.equal(result.status, 99, `expected the gh failure to be the exit status: ${result.stderr}`);
+});
 
 for (const [wrapper, usage] of [
   ['pi-task.sh', /usage: pi-task\.sh <issue-number\|task-id> <provider\/model>/],
