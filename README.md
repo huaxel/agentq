@@ -46,10 +46,25 @@ those overrides win over the home.
 
 ## Start here
 
-**Requirements:** Node.js 22.5+, npm, and git. The recommended collector uses
+**Requirements:** Node.js 22.19+, npm, and git. The recommended collector uses
 [tokscale](https://github.com/junhoyeo/tokscale) through its local command or an
 `npx` fallback; the legacy ccusage-compatible path remains available by
 omitting `--tokscale`. `agentq` additionally expects `gh` and `pi`.
+
+`package.json` declares `engines.node` `>=22.19.0` for the project, so the floor
+holds for both install modes. Only the full-install graph supplies the reason
+for that number: a full `npm ci` is the only install that pulls the Pi SDK
+(`@earendil-works/pi-coding-agent` 0.84.1), which declares `>=22.19.0`. The SDK
+is a development dependency because only the opt-in CUA feedback executor
+imports it. `npm ci --omit=dev` installs the runtime dependencies alone — the
+provider usage fetcher behind standard quota collection, `tokscale`, and the
+dashboard and queue packages — so CUA feedback needs a full install.
+
+Dispatch runs whichever `pi` the environment resolves on `PATH`, because
+`pi-task.sh` runs bare `pi`. An `npm run` script has `node_modules/.bin`
+prepended to `PATH`, so `npm run agentq` reaches a full install's pinned binary
+there; a direct `node bin/agentq.js`, an installed `agentq`, or the MCP server
+uses the effective `PATH` and starts your own `pi`.
 
 ```bash
 npm ci
@@ -150,8 +165,11 @@ pricing + benchmark inputs ────────┘          │
 | `$AGENTQ_HOME/config/` | your setup: subscriptions, fees, provider mappings, aliases, runnables |
 | `$AGENTQ_HOME/data/` | benchmark registry, per-machine usage bundles, quota, prices, snapshots, queue |
 
-The implementation is plain CommonJS on Node 22. Runtime modules avoid external
-packages; development installs Biome, TypeScript, and a pinned `pi` CLI.
+The implementation is plain CommonJS on Node 22. Runtime code imports two
+external packages — the provider usage fetcher and `ws` for the dashboard — and
+runs `tokscale` from `PATH`, with an `npx` fallback. Development adds Biome,
+TypeScript, and the pinned Pi SDK, whose `node_modules/.bin/pi` is a separate
+install from any `pi` on `PATH`.
 
 ## Documentation
 

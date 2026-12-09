@@ -7,10 +7,30 @@ reuse the repository's quota-aware model resolver.
 
 ## Requirements
 
-- Node.js 22.5+
+- Node.js 22.19+
 - git
 - GitHub CLI (`gh`) authenticated for issue/repository discovery and issue enqueue
-- `pi` (installed locally by `npm ci`, or available on `PATH`)
+- `pi` on `PATH` (see below); a full `npm ci` supplies one as
+  `node_modules/.bin/pi`
+
+Node 22.19+ comes from the declared floor in `package.json` `engines.node`,
+which holds for both install modes. Only the full-install graph supplies the
+reason for that number: a full `npm ci` is the only install that pulls the Pi
+SDK (`@earendil-works/pi-coding-agent` 0.84.1), which declares `>=22.19.0`. The
+SDK is a development dependency because only the opt-in CUA feedback executor
+imports it. A full `npm ci` also puts the pinned `pi` in `node_modules/.bin`,
+which is a different install from a `pi` you installed yourself.
+
+`npm ci --omit=dev` installs the runtime dependencies only: the provider usage
+fetcher behind standard quota collection, `tokscale`, and the dashboard and
+queue packages. The SDK is absent there, so CUA feedback needs a full checkout
+install.
+
+`pi-task.sh` runs bare `pi`, so dispatch starts whichever `pi` the environment
+resolves on `PATH`. An `npm run` script has `node_modules/.bin` prepended to
+`PATH`, so `npm run agentq` reaches a full install's pinned binary; a direct
+`node bin/agentq.js`, an installed `agentq`, or the MCP server uses the
+effective `PATH`.
 
 Jules execution additionally requires `JULES_API_KEY` and a repository connected
 to the Jules GitHub app. Runnables with `"harness": "claude"` require the Claude
@@ -413,10 +433,14 @@ npm run agentq -- --source orchestrator --kind feedback drain --model auto --cua
 Configure `AGENTQ_CUA_INTEGRATION_ROOT` to an already-installed, reviewed local
 Pi Durable CUA integration and `CUA_HOME` to the local CUA runtime state.
 Optionally set `AGENTQ_PI_AGENT_DIR` to select an existing Pi profile; otherwise
-the SDK uses its default agent directory. The executor creates a uniquely named
-local QEMU VM from `ghcr.io/trycua/linux:24.04` by default (override with
-`AGENTQ_CUA_IMAGE`), with guest networking disabled, no published ports/services,
-a 24-hour deletion backstop, and explicit cleanup.
+the SDK uses its default agent directory. The executor imports the pinned Pi SDK
+on the host at run time, so it needs a full checkout `npm ci`; under
+`npm ci --omit=dev` that import is missing and the job exits nonzero with the
+executor's generic failure message, which does not name the missing package.
+The executor creates a uniquely named local QEMU VM from
+`ghcr.io/trycua/linux:24.04` by default (override with `AGENTQ_CUA_IMAGE`), with
+guest networking disabled, no published ports/services, a 24-hour deletion
+backstop, and explicit cleanup.
 It sends only clean tracked `HEAD` source (never `.git`, dotenv/auth files, or
 host user config) and, when present and manifest-matched, the repository's
 existing `node_modules` tree. No package install or network access occurs in
