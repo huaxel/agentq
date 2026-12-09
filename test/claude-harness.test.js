@@ -669,7 +669,7 @@ test('drain continues past a refused job and still runs the next task', async (t
   const db = path.join(root, 'jobs.sqlite');
   const ran = path.join(root, 'ran.txt');
   const executor = path.join(root, 'fake-executor.sh');
-  fs.writeFileSync(executor, `#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$1\" >> ${JSON.stringify(ran)}\n`, { mode: 0o755 });
+  fs.writeFileSync(executor, `#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' "$1" >> ${JSON.stringify(ran)}\n`, { mode: 0o755 });
 
   const source = new SqliteSource(db);
   await source.start();

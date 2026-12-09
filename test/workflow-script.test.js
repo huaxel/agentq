@@ -31,6 +31,7 @@ function runWrapper(name, args, options = {}) {
   });
 }
 
+// biome-ignore-start lint/suspicious/noTemplateCurlyInString: Match literal shell expansions in the wrapper source.
 test('pi-workflow.sh JSON-encodes issue text for JS embedding, not @Q', () => {
   assert.ok(!SCRIPT.includes('${title@Q}'), 'shell @Q quoting is invalid JavaScript');
   assert.ok(!SCRIPT.includes('${body@Q}'));
@@ -52,6 +53,8 @@ test('pi-workflow.sh JSON-encodes the issue title in the generated meta', () => 
   assert.ok(!SCRIPT.includes("description: 'Implement GitHub issue #${ISSUE}: ${title}'"));
   assert.ok(SCRIPT.includes("'Implement GitHub issue #${ISSUE}: ' + ${TITLE_JS}"));
 });
+
+// biome-ignore-end lint/suspicious/noTemplateCurlyInString: End of literal shell source checks.
 
 // Variables through which a caller (or CI) hands a checkout to git. Scrubbed so
 // the fixture below decides whether there is a repository, not the ambient one.

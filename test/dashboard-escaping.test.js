@@ -32,12 +32,14 @@ test('dashboard passes ids via data attributes, never inline JS strings', () => 
   // (The export is the evaluated outer template, so inner client sinks
   // read as plain ${...} here; source uses \${...} to defer them.)
   assert.ok(DASHBOARD_HTML.includes('this.dataset.id'));
+  // biome-ignore-start lint/suspicious/noTemplateCurlyInString: Match literal client-side interpolation in the exported HTML.
   assert.ok(!DASHBOARD_HTML.includes("showTaskDetail('${esc(t.id)}')"));
   assert.ok(!DASHBOARD_HTML.includes("showTaskDetail('${escJs(t.id)}')"));
   assert.ok(!DASHBOARD_HTML.includes("updatePriority('${esc(t.id)}'"));
   assert.ok(!DASHBOARD_HTML.includes("deleteTask('${esc(id)}')"));
   assert.ok(DASHBOARD_HTML.includes('escClass(t.status)'));
   assert.ok(DASHBOARD_HTML.includes('value="${esc(pri)}"'));
+  // biome-ignore-end lint/suspicious/noTemplateCurlyInString: End of literal HTML checks.
 });
 
 test('dashboard escapes task prompts, models, and event details', () => {
@@ -51,6 +53,8 @@ test('dashboard escapes the status class fragment in task detail', () => {
   // The task table already uses escClass(t.status); the detail view must too,
   // or a hostile status value breaks out of the class="..." attribute
   // (stored XSS in the dashboard origin).
+  // biome-ignore-start lint/suspicious/noTemplateCurlyInString: Match literal client-side interpolation in the exported HTML.
   assert.ok(DASHBOARD_HTML.includes('badge-${escClass(data.status)}'));
   assert.ok(!DASHBOARD_HTML.includes('badge-${data.status}"'));
+  // biome-ignore-end lint/suspicious/noTemplateCurlyInString: End of literal HTML checks.
 });
