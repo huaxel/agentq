@@ -50,6 +50,23 @@ if [ "${3:-}" = --agentq-pinned-input ] && { [ "${AGENTQ_PINNED_INPUT:-}" != 1 ]
   echo "Queued input metadata is missing; forward arguments, stdin, AGENTQ input environment, AGENTQ_WORKTREE and BASE_BRANCH." >&2
   exit 1
 fi
+# Standalone mode names a GitHub issue, and the issue number also becomes the
+# worktree slug below. Validate it BEFORE resolving BASE or the repo root and
+# before spending a gh call: a spec is queued (pinned stdin), never fetched by
+# number, so a bad number must not fail first with whatever the checkout makes
+# of the git preflight (a detached HEAD has no branch to name).
+if [ "${AGENTQ_PINNED_INPUT:-}" != 1 ] && [ -z "${AGENTQ_JOB_ID:-}" ]; then
+  case "$SUBJECT" in
+    ''|*[!0-9]*) echo "claude-task.sh standalone mode needs a positive issue number, got '${SUBJECT}'." >&2; exit 2 ;;
+  esac
+  case "$SUBJECT" in
+    *[1-9]*) : ;;
+    *) echo "claude-task.sh standalone mode needs a positive issue number, got '${SUBJECT}'." >&2; exit 2 ;;
+  esac
+fi
+
+# Git preflight: both modes need BASE and the repo root, and a valid standalone
+# run resolves them before any gh call.
 BASE="${BASE_BRANCH:-$(git symbolic-ref --short HEAD)}"
 
 root="$(git rev-parse --show-toplevel)"
@@ -61,15 +78,6 @@ elif [ -n "${AGENTQ_JOB_ID:-}" ]; then
   echo "Queued task execution requires pinned input; enqueue a new job." >&2
   exit 1
 else
-  # Standalone mode names a GitHub issue. Validate it BEFORE spending a gh
-  # call: a spec is queued (pinned stdin), never fetched by number.
-  case "$SUBJECT" in
-    ''|*[!0-9]*) echo "claude-task.sh standalone mode needs a positive issue number, got '${SUBJECT}'." >&2; exit 2 ;;
-  esac
-  case "$SUBJECT" in
-    *[1-9]*) : ;;
-    *) echo "claude-task.sh standalone mode needs a positive issue number, got '${SUBJECT}'." >&2; exit 2 ;;
-  esac
   echo "▶ issue #${SUBJECT} — fetching standalone input via gh"
   task_input="$(gh issue view "$SUBJECT" --json number,title,body,url,updatedAt)"
 fi

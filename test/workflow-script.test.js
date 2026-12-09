@@ -53,6 +53,20 @@ test('pi-workflow.sh JSON-encodes the issue title in the generated meta', () => 
   assert.ok(SCRIPT.includes("'Implement GitHub issue #${ISSUE}: ' + ${TITLE_JS}"));
 });
 
+// Variables through which a caller (or CI) hands a checkout to git. Scrubbed so
+// the fixture below decides whether there is a repository, not the ambient one.
+const GIT_REPO_DISCOVERY_ENV = [
+  'BASE_BRANCH',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+];
+
 for (const wrapper of ['pi-task.sh', 'claude-task.sh', 'pi-workflow.sh']) {
   test(`${wrapper} validates the standalone issue number before calling gh`, (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-standalone-'));
@@ -63,12 +77,25 @@ for (const wrapper of ['pi-task.sh', 'claude-task.sh', 'pi-workflow.sh']) {
     // Any gh invocation proves the validation ran too late.
     fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\ntouch ${JSON.stringify(called)}\nexit 99\n`, { mode: 0o755 });
 
+    // A rejected subject must be refused on its own: before BASE or the repo
+    // root are resolved, so neither an ambient BASE_BRANCH nor a detached HEAD
+    // (the CI checkout) decides the outcome. Run from a directory that is not a
+    // repository with repo discovery removed, so a partial git preflight would
+    // fail with git's own error instead of exit 2.
+    const cwd = path.join(dir, 'cwd');
+    fs.mkdirSync(cwd);
+    const env = { ...STANDALONE_ENV, PATH: `${bin}${path.delimiter}${STANDALONE_ENV.PATH}` };
+    for (const name of GIT_REPO_DISCOVERY_ENV) delete env[name];
+    // Keeps git from walking above the fixture when TMPDIR is itself inside a
+    // repository.
+    env.GIT_CEILING_DIRECTORIES = dir;
+
     for (const subject of ['not-a-number', '0', '-5', '12abc']) {
-      const result = runWrapper(wrapper, [subject, 'test/model'], {
-        env: { ...STANDALONE_ENV, PATH: `${bin}${path.delimiter}${STANDALONE_ENV.PATH}` },
-      });
+      const result = runWrapper(wrapper, [subject, 'test/model'], { cwd, env });
       assert.equal(result.status, 2, `${wrapper} ${subject}: ${result.stderr}`);
       assert.match(result.stderr, /standalone mode needs a positive issue number/);
+      // A git refusal (fatal: ...) is not the validation refusal.
+      assert.doesNotMatch(result.stderr, /fatal:/, `${wrapper} ${subject}: ${result.stderr}`);
       assert.equal(fs.existsSync(called), false, `${wrapper} must not call gh for ${subject}`);
     }
   });
