@@ -317,38 +317,6 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
       return;
     }
 
-    // --- SSE event stream ---
-    // Placed BEFORE the blanket auth check because EventSource cannot send
-    // custom headers — this handler accepts auth via query-param token.
-    if (pathname === '/api/events' && req.method === 'GET') {
-      // SSE endpoint for real-time dashboard updates. The dashboard connects
-      // once and receives push events when tasks or workers change state.
-      // Auth: if AUTH_TOKEN is set, accept it via query param (EventSource
-      // can't send custom headers) or via Authorization header.
-      const token = process.env.AUTH_TOKEN;
-      if (token) {
-        const qsToken = params.get('token');
-        const hdrToken = bearerTokenMatches(req.headers.authorization, token);
-        if (!safeEqual(qsToken, token) && !hdrToken) {
-          sendError(res, 'Unauthorized', 401);
-          return;
-        }
-      }
-      if (sseClients.size >= MAX_SSE_CLIENTS) {
-        sendError(res, 'Too many event-stream clients', 503);
-        return;
-      }
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-      });
-      res.write('retry: 3000\n\n');
-      sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
-      return;
-    }
-
     // Auth check for the whole API when AUTH_TOKEN is set. This covers every
     // method, not just POST: claiming a task mutates state, and plain reads
     // (task prompts/repos, usage/spend, workers) are themselves sensitive once
@@ -385,6 +353,38 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
     // bodyless requests stay accepted (see declaresBody).
     if (declaresBody(req) && !isJsonMediaType(req.headers['content-type'])) {
       sendError(res, 'Content-Type must be application/json', 415);
+      return;
+    }
+
+    // --- SSE event stream ---
+    // Real-time dashboard updates: one connection, push frames as tasks and
+    // workers change state. It sits behind the AUTH_TOKEN gate above, like
+    // every other /api read. It used to sit in front of that gate and take the
+    // token from the query string, because EventSource cannot send a header —
+    // which put a live credential in access logs, browser history and Referer.
+    // The dashboard reads the stream with a fetch that sends Authorization, so
+    // a header is the only way in.
+    if (pathname === '/api/events' && req.method === 'GET') {
+      // A `token` in the URL is refused even when a valid Authorization header
+      // accompanies it, and even when no token is configured at all: easing
+      // either case would keep the leak working for whoever copied an old URL.
+      // The answer names the rule and never echoes the submitted value.
+      if (params.has('token')) {
+        sendError(res, 'tokens are not accepted in the URL; send Authorization: Bearer', 400);
+        return;
+      }
+      if (sseClients.size >= MAX_SSE_CLIENTS) {
+        sendError(res, 'Too many event-stream clients', 503);
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write('retry: 3000\n\n');
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
       return;
     }
 

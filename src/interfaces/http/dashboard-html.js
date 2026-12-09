@@ -119,7 +119,6 @@ th { color: var(--fg2); font-weight: 500; font-size: 0.75rem; text-transform: up
 
 <script>
 let currentFilter = 'all';
-let evtSource = null;
 
 function esc(s) {
   return typeof s === 'string'
@@ -141,33 +140,58 @@ function safeHref(value) {
 }
 
 // When AUTH_TOKEN is set server-side, every /api/* call below needs it too —
-// there's no login form, so remember a token in localStorage and prompt once
-// (not once per parallel request) the first time a call comes back 401.
-let authToken = localStorage.getItem('orchestratorToken') || '';
+// there's no login form, so ask once (not once per parallel request) the first
+// time a call comes back 401. The token lives in this page's memory only: it is
+// never written to storage and never put in a URL, so a reload asks again,
+// which is also the only way to replace a token the server now refuses.
+let authToken = '';
 let pendingAuthPrompt = null;
+let authPromptDismissed = false;
+
+// Older builds kept the token in localStorage. Drop the key without reading
+// it: whatever is there is a live credential from a past page, and nothing
+// here should reuse it. Storage can also be denied outright (private windows,
+// blocked cookies) and must not take the dashboard down with it.
+try { localStorage.removeItem('orchestratorToken'); } catch { /* storage unavailable */ }
 
 function promptForToken() {
+  if (authPromptDismissed) return Promise.resolve();
   if (!pendingAuthPrompt) {
     pendingAuthPrompt = Promise.resolve().then(() => {
       const entered = prompt('This orchestrator requires an auth token (AUTH_TOKEN). Enter it:');
       pendingAuthPrompt = null;
-      if (entered) {
-        authToken = entered;
-        localStorage.setItem('orchestratorToken', authToken);
-      }
+      if (entered) authToken = entered;
+      // A cancelled prompt or an empty answer is a decision, not something to
+      // ask again on the next poll: without this the page prompts forever.
+      else authPromptDismissed = true;
     });
   }
   return pendingAuthPrompt;
 }
 
+function authHeaders(extra) {
+  return { ...(extra || {}), ...(authToken ? { Authorization: 'Bearer ' + authToken } : {}) };
+}
+
 async function authFetch(url, opts = {}) {
-  const withAuth = () => ({ ...opts, headers: { ...(opts.headers || {}), ...(authToken ? { Authorization: 'Bearer ' + authToken } : {}) } });
-  let res = await fetch(url, withAuth());
-  if (res.status === 401) {
+  // The credential this request actually carries, captured before it goes out.
+  // Five reads start together; one of them can be refused while a sibling has
+  // already asked for the token and retried with it. Comparing against the
+  // token that is known *now* would read that late 401 as a refusal of a
+  // credential this request never sent, drop the response and leave the page
+  // half rendered. Only a 401 to a request that carried a token is a refusal.
+  const sentToken = authToken;
+  const res = await fetch(url, { ...opts, headers: authHeaders(opts.headers) });
+  if (res.status !== 401 || sentToken) return res;
+  // No credential went out, so this asks for one — unless a sibling already
+  // did, in which case the token it obtained is used as is, without a second
+  // prompt (and without waiting on a prompt that is already settled).
+  if (!authToken) {
+    if (authPromptDismissed) return res;
     await promptForToken();
-    res = await fetch(url, withAuth());
+    if (!authToken) return res;
   }
-  return res;
+  return fetch(url, { ...opts, headers: authHeaders(opts.headers) });
 }
 
 async function postJson(url, body) {
@@ -184,13 +208,15 @@ async function postJson(url, body) {
   return res.json().catch(() => ({}));
 }
 
-// Attribution for approve/reject — no login system here, just remember a
-// name locally once, same pattern as the auth token above.
-let operatorName = localStorage.getItem('orchestratorOperator') || '';
+// Attribution for approve/reject — no login system here, just remember a name
+// once. A name is not a credential, so keeping it across reloads is fine;
+// storage may still be denied, and then it simply lives in memory.
+let operatorName = '';
+try { operatorName = localStorage.getItem('orchestratorOperator') || ''; } catch { /* storage unavailable */ }
 function getOperatorName() {
   if (!operatorName) {
     operatorName = (prompt('Your name (for approve/reject attribution):') || '').trim() || 'admin';
-    localStorage.setItem('orchestratorOperator', operatorName);
+    try { localStorage.setItem('orchestratorOperator', operatorName); } catch { /* storage unavailable */ }
   }
   return operatorName;
 }
@@ -255,6 +281,10 @@ async function fetchData() {
     authFetch('/api/rate-limits'),
     authFetch('/api/utilization'),
   ]);
+  // A 401 (no token yet, or a cancelled prompt) and an outage answer with an
+  // error body; rendering it would fill the cards with "undefined" while the
+  // live indicator already reports the problem.
+  if (!tasksRes.ok || !workersRes.ok || !usageRes.ok) return;
   const tasks = await tasksRes.json();
   const workers = await workersRes.json();
   const usage = await usageRes.json();
@@ -369,41 +399,280 @@ async function pruneTasks() {
   }
 }
 
-function connectSse() {
-  if (evtSource) { evtSource.close(); }
+// --- Live updates ---
+// The stream used to be an EventSource, which cannot send an Authorization
+// header and therefore carried the token in the query string (?token=...),
+// where it lands in access logs, history and Referer. It is a same-origin
+// fetch now, read as a stream and framed here.
+
+// The server's event names, and nothing else: a comment, the keep-alive, or an
+// event a newer server adds is parsed and ignored.
+const LIVE_EVENT_NAMES = new Set([
+  'task-created', 'task-claimed', 'task-completed', 'task-approved',
+  'task-rejected', 'tasks-pruned', 'task-deleted', 'task-updated',
+  'tasks-bulk-updated', 'worker-updated', 'tasks-recovered',
+  'jules-state-change', 'jules-progress', 'jules-activity',
+  'jules-session-created', 'jules-complete',
+]);
+
+const LIVE_RETRY_MIN_MS = 1000;
+const LIVE_RETRY_MAX_MS = 30000;
+// The only bytes this page will hold for a frame. Server-sent payloads are
+// larger than this on purpose — a task's event carries its whole body — which
+// is exactly why none of it is kept: the reader uses the line to notice an
+// event arrived and drops the content.
+const LIVE_MAX_LINE_BYTES = 64 * 1024;
+const LIVE_MAX_EVENT_NAME_BYTES = 64;
+
+let liveController = null;   // the one open connection
+let liveRetryTimer = null;   // the one pending reconnect
+let liveRetries = 0;
+let liveStopped = false;
+let liveOpened = false;
+// Bumped whenever the page tears the stream down or opens it again. A
+// connectLiveEvents() call that is parked on an await (the fetch, the token
+// prompt) compares this afterwards and drops its result instead of applying it
+// to a connection that has since been replaced — otherwise a 401 for the old
+// page's request would mark the restored page's fresh connection refused.
+let liveEpoch = 0;
+let pollTimer = null;
+let fallbackTimer = null;
+
+function setLiveStatus(text, color) {
   const indicator = document.getElementById('sseIndicator');
   const statusEl = document.getElementById('sseStatus');
-  indicator.className = 'spinner';
-  statusEl.textContent = 'Connecting...';
-  const sseUrl = authToken ? '/api/events?token=' + encodeURIComponent(authToken) : '/api/events';
-  evtSource = new EventSource(sseUrl);
-  evtSource.addEventListener('task-created', () => fetchData());
-  evtSource.addEventListener('task-claimed', () => fetchData());
-  evtSource.addEventListener('task-completed', () => fetchData());
-  evtSource.addEventListener('task-approved', () => fetchData());
-  evtSource.addEventListener('task-rejected', () => fetchData());
-  evtSource.addEventListener('tasks-pruned', () => fetchData());
-  evtSource.addEventListener('task-deleted', () => fetchData());
-  evtSource.addEventListener('task-updated', () => fetchData());
-  evtSource.addEventListener('tasks-bulk-updated', () => fetchData());
-  evtSource.addEventListener('worker-updated', () => fetchData());
-  evtSource.addEventListener('tasks-recovered', () => fetchData());
-  evtSource.addEventListener('jules-state-change', () => fetchData());
-  evtSource.addEventListener('jules-progress', () => fetchData());
-  evtSource.addEventListener('jules-activity', () => fetchData());
-  evtSource.addEventListener('jules-session-created', () => fetchData());
-  evtSource.addEventListener('jules-complete', () => fetchData());
-  evtSource.onerror = () => {
-    indicator.style.borderTopColor = 'var(--red)';
-    statusEl.textContent = 'Disconnected — reconnecting...';
-    document.getElementById('lastUpdate').textContent = '';
-  };
-  evtSource.onopen = () => {
-    indicator.style.borderTopColor = 'var(--green)';
-    statusEl.textContent = 'Live';
-    document.getElementById('lastUpdate').textContent = '— ' + new Date().toLocaleTimeString();
+  if (indicator) indicator.style.borderTopColor = color;
+  if (statusEl) statusEl.textContent = text;
+}
+
+// Frames as the server writes them — 'event:' and 'data:' lines, a blank line
+// ending the frame — but read from arbitrarily split chunks: a frame broken
+// across two reads, or the LF of a CRLF pair arriving in the next one, still
+// parses. Only complete frames are dispatched. Comments, 'retry:' and 'id:'
+// carry nothing this page uses, and a frame with no 'data:' line (the
+// keep-alive) dispatches nothing at all.
+//
+// The page never reads a payload, so nothing but the event name and one flag
+// is kept: data values are dropped as they arrive instead of accumulated, and a
+// line longer than LIVE_MAX_LINE_BYTES stops being buffered. A task's payload
+// is bigger than that on purpose, so an over-long line is not treated as a
+// fault: a 'data' line is still recognized from the bytes kept before the cap,
+// the frame still ends on its blank line, and the refresh happens — only the
+// bytes are gone. Holding them instead would either grow without bound or
+// force the connection down and the update missed.
+function createFrameReader(onFrame) {
+  let line = '';            // buffered prefix of the line being read
+  let truncated = false;    // ...rest of it discarded, too long to keep
+  let afterCr = false;
+  let name = '';
+  let hasData = false;
+
+  function reset() { name = ''; hasData = false; }
+
+  function endFrame() {
+    // No 'data:' line means the keep-alive, which dispatches nothing.
+    if (hasData) onFrame(name || 'message');
+    reset();
+  }
+
+  function readLine(text, tooLong) {
+    // A truncated line always has content, so a blank line still ends a frame.
+    if (text === '') { endFrame(); return; }
+    if (text[0] === ':') return;              // comment or keep-alive banner
+    const colon = text.indexOf(':');
+    const field = colon === -1 ? text : text.slice(0, colon);
+    if (field === 'data') { hasData = true; return; }   // content never used
+    if (field !== 'event' || tooLong) return;           // 'id', 'retry', junk
+    let value = colon === -1 ? '' : text.slice(colon + 1);
+    if (value[0] === ' ') value = value.slice(1);
+    // Bounded: a name too long for any real event can never match the known
+    // set, so it is dropped rather than kept as state of its own.
+    name = value.length <= LIVE_MAX_EVENT_NAME_BYTES ? value : '';
+  }
+
+  // Append at most what fits. Past that the tail is discarded unbuffered and
+  // the line is remembered as truncated, so a peer that never sends a newline
+  // costs this page nothing more than one capped buffer.
+  function append(text) {
+    if (text === '' || truncated) return;
+    const room = LIVE_MAX_LINE_BYTES - line.length;
+    if (text.length <= room) { line += text; return; }
+    line += text.slice(0, room);
+    truncated = true;
+  }
+
+  return function write(chunk) {
+    if (!chunk) return;
+    if (afterCr) {
+      afterCr = false;
+      if (chunk[0] === '\\n') chunk = chunk.slice(1);
+    }
+    let start = 0;
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (ch !== '\\n' && ch !== '\\r') continue;
+      // Every line goes through append(), including one that ends inside this
+      // chunk: a cap that only guarded the leftover tail was no cap at all.
+      append(chunk.slice(start, i));
+      const text = line;
+      const tooLong = truncated;
+      line = '';
+      truncated = false;
+      if (ch === '\\r') {
+        if (i + 1 < chunk.length) { if (chunk[i + 1] === '\\n') i++; }
+        else afterCr = true;
+      }
+      start = i + 1;
+      readLine(text, tooLong);
+    }
+    if (start < chunk.length) append(chunk.slice(start));
   };
 }
+
+function scheduleLiveReconnect() {
+  if (liveStopped || liveRetryTimer) return;
+  const delay = Math.min(LIVE_RETRY_MAX_MS, LIVE_RETRY_MIN_MS * Math.pow(2, liveRetries));
+  liveRetries = Math.min(liveRetries + 1, 16);
+  liveRetryTimer = setTimeout(() => { liveRetryTimer = null; connectLiveEvents(); }, delay);
+}
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function stopLiveUpdates() {
+  liveEpoch++;
+  liveStopped = true;
+  if (liveRetryTimer) { clearTimeout(liveRetryTimer); liveRetryTimer = null; }
+  if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+  stopPolling();
+  const controller = liveController;
+  liveController = null;
+  if (controller) controller.abort();
+}
+
+function startLiveUpdates() {
+  liveEpoch++;
+  liveStopped = false;
+  connectLiveEvents();
+}
+
+async function connectLiveEvents() {
+  if (liveStopped || liveController) return;
+  const epoch = liveEpoch;
+  const controller = new AbortController();
+  liveController = controller;
+  const release = () => { if (liveController === controller) liveController = null; };
+  // True only while this attempt is still the page's current one.
+  const current = () => epoch === liveEpoch && !liveStopped;
+  setLiveStatus('Connecting...', 'var(--accent)');
+
+  // The credential this attempt carries. A sibling read can obtain the token
+  // while this request is in flight; a 401 to a request that went out without
+  // one asks for a token, it does not refuse the one now in memory.
+  const sentToken = authToken;
+  let res;
+  try {
+    res = await fetch('/api/events', {
+      headers: authHeaders(),
+      redirect: 'error',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+  } catch {
+    release();
+    if (!current() || controller.signal.aborted) return; // teardown, not a fault
+    setLiveStatus('Disconnected — reconnecting...', 'var(--red)');
+    scheduleLiveReconnect();
+    return;
+  }
+  // The page may have gone away while that request was in flight.
+  if (!current()) { release(); return; }
+
+  if (res.status === 401) {
+    release();
+    // One prompt per page load. A cancelled answer, or a 401 to a request that
+    // did carry the token, stops here and asks for a reload rather than
+    // reconnecting into the same 401 forever.
+    if (sentToken) {
+      setLiveStatus('Authentication required — reload to enter a token', 'var(--red)');
+      liveStopped = true;
+      return;
+    }
+    if (!authToken) {
+      if (authPromptDismissed) {
+        setLiveStatus('Authentication required — reload to enter a token', 'var(--red)');
+        liveStopped = true;
+        return;
+      }
+      await promptForToken();
+      if (!current()) return;
+      if (!authToken) {
+        setLiveStatus('Authentication required — reload to enter a token', 'var(--red)');
+        liveStopped = true;
+        return;
+      }
+    }
+    // A token is in hand, whether this attempt asked for it or a sibling read
+    // did: open the stream again with it.
+    liveRetries = 0;
+    connectLiveEvents();
+    return;
+  }
+
+  if (!res.ok || !res.body) {
+    release();
+    setLiveStatus('Disconnected — reconnecting...', 'var(--red)');
+    scheduleLiveReconnect();
+    return;
+  }
+
+  liveOpened = true;
+  stopPolling();
+  setLiveStatus('Live', 'var(--green)');
+  const stamp = document.getElementById('lastUpdate');
+  if (stamp) stamp.textContent = '— ' + new Date().toLocaleTimeString();
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const write = createFrameReader((name) => {
+    // A complete frame proves this stream is delivering, so the next drop
+    // starts its wait over. Without that a server that accepts and immediately
+    // closes would keep reconnecting at the first step forever.
+    liveRetries = 0;
+    if (LIVE_EVENT_NAMES.has(name)) fetchData();
+  });
+  let broken = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      write(decoder.decode(value, { stream: true }));
+    }
+  } catch {
+    broken = true;
+  }
+  // A failed read leaves the body unread, so close it rather than reconnecting
+  // on top of a stream nobody is draining.
+  const tornDown = controller.signal.aborted;
+  if (broken && !tornDown) { try { controller.abort(); } catch { /* already gone */ } }
+  release();
+  if (tornDown || !current()) return;
+  // EOF (a server restart, a proxy timeout) and a failed read mean the same
+  // thing to this page: reconnect, backing off so a peer that closes
+  // immediately cannot be hammered.
+  setLiveStatus(broken ? 'Disconnected — reconnecting...' : 'Reconnecting...', 'var(--red)');
+  scheduleLiveReconnect();
+}
+
+// A page on its way out — closed, navigated away, or frozen into the
+// back/forward cache — must not leave a socket or a pending timer behind.
+// 'pagehide' covers all three; a bfcache page comes back with
+// 'pageshow.persisted', and only then is the stream reopened.
+window.addEventListener('pagehide', stopLiveUpdates);
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) { liveOpened = false; startLiveUpdates(); fetchData(); }
+});
 
 function renderStats(tasks, workers, usage) {
   const counts = { pending: 0, running: 0, succeeded: 0, failed: 0 };
@@ -576,12 +845,13 @@ async function exportTasks(format) {
 }
 
 fetchData();
-connectSse();
-// Fallback: if SSE fails to connect, fall back to polling after 10s
-setTimeout(() => {
-  if (!evtSource || evtSource.readyState === EventSource.CLOSED) {
-    setInterval(fetchData, 5000);
-  }
+startLiveUpdates();
+// Fallback: if the stream has not opened within 10s (a proxy that buffers
+// events, an extension that blocks it), poll so the table still refreshes.
+fallbackTimer = setTimeout(() => {
+  fallbackTimer = null;
+  if (liveOpened || pollTimer) return;
+  pollTimer = setInterval(fetchData, 5000);
 }, 10000);
 </script>
 </body>

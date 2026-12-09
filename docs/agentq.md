@@ -486,11 +486,13 @@ gate**:
 
 The orchestrator has a single credential (`AUTH_TOKEN`): anyone who holds it
 can create, approve, and claim, so the token is the trust boundary for the
-queue API. `trust_level` on a task is an assertion by its creator under that
-token, not a server-verified identity. Likewise, the interactive menu asks
-whether the issue comes from a public repo and defaults to *untrusted*; a trusted
-run requires an explicit answer. The CLI and programmatic enqueue also default
-to *untrusted*.
+queue API. It travels in an `Authorization: Bearer` header, never in a URL —
+the dashboard's event stream included (see [The dashboard
+session](#the-dashboard-session)). `trust_level` on a task is an assertion by
+its creator under that token, not a server-verified identity. Likewise, the
+interactive menu asks whether the issue comes from a public repo and defaults
+to *untrusted*; a trusted run requires an explicit answer. The CLI and
+programmatic enqueue also default to *untrusted*.
 
 Pruning retains terminal prerequisites while they have unfinished dependents.
 Automatic cleanup skips them; explicit deletion refuses them. This preserves
@@ -1204,7 +1206,7 @@ Important endpoints:
 | `POST` | `/api/tasks/:id/reject` | reject pending work |
 | `POST` | `/api/workers` | register a worker |
 | `POST` | `/api/workers/:id/heartbeat` | renew the claims the beat names |
-| `GET` | `/api/events` | SSE event stream |
+| `GET` | `/api/events` | SSE event stream (bearer header; a URL token is refused) |
 | `GET` | `/api/tasks/export?format=csv` | export task data |
 
 `/api/tasks/next` is `POST` only: claiming moves a task to running and takes
@@ -1235,6 +1237,50 @@ an origin, including when it sends no `Origin` at all. A malformed `Origin` —
 empty, `null`, or one carrying userinfo, a path, a query or a fragment — is
 denied rather than compared. Safe methods, and non-browser requests that send
 no fetch metadata, are unaffected.
+
+### The dashboard session
+
+The page served at `/` carries no data of its own: it loads, then reads
+`/api/*`, so the `AUTH_TOKEN` gate covers everything it shows. With a token
+configured the first refused read asks for it once — five parallel reads share
+one prompt — and the answer lives in the page's memory only. It is never
+written to storage and never put in a URL, so a reload asks again and closing
+the tab ends the credential's life in the browser. Storage that is denied
+outright (a private window, blocked cookies) does not break the page; the token
+and the approve/reject operator name, which is not a secret and may persist,
+simply stay in memory.
+
+Two deliberate breaking consequences:
+
+- **`GET /api/events?token=...` no longer works.** The stream is gated like
+  every other read — `401` without the header — and a `token` in the query
+  string is refused with `400` even when a valid header accompanies it, and
+  even when no token is configured at all. A credential in a URL lands in
+  access logs, proxy logs, shell history and `Referer`; accepting it "just for
+  the stream" would keep that leak alive. The refusal names the rule and never
+  echoes the submitted value. The dashboard reads the stream with a same-origin
+  `fetch` that sends `Authorization: Bearer`, `redirect: 'error'`, and frames
+  the bytes itself — comments, `retry:` hints and data-less keep-alives are
+  ignored, only a complete frame of a known event triggers a refresh, and a
+  frame split across reads (CRLF included) still parses.
+- **A page opened before the upgrade has to be reloaded.** A tab still running
+  the old script has no header to send, so the server refuses its stream and
+  its own reconnect loop keeps failing; reloading it is the way back in. The
+  page described here asks for the token once instead: entering it reconnects,
+  and cancelling stops reconnecting and leaves `Authentication required —
+  reload to enter a token` in the live indicator rather than prompting in a
+  loop. An older build also stored the token under the `localStorage` key
+  `orchestratorToken`; this one removes that key on load without reading it, so
+  a token from a previous version is never reused — the reload asks once
+  more.
+
+Live updates are still the `/api/events` stream. One connection and one retry
+timer exist at a time; EOF and a transient failure reconnect with a backoff
+that starts at 1 s, doubles to a 30 s cap, and restarts once a frame is
+delivered. `pagehide` aborts the connection and clears its timers, and a page
+restored from the back/forward cache reopens the stream. If the stream never
+opens (a proxy that buffers events, an extension that blocks it) the page falls
+back to polling every 5 s, as before.
 
 ### Creating a task
 

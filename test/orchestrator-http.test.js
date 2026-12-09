@@ -1485,6 +1485,83 @@ test('graceful shutdown closes active SSE clients', async () => {
   } finally { await closeServer({ server, db }); }
 });
 
+/** Read the opening bytes of an SSE response, then hang up. */
+function openEventStream(port, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/events', method: 'GET', headers }, (res) => {
+      res.once('data', (chunk) => {
+        res.destroy();
+        resolve({ status: res.statusCode, headers: res.headers, first: String(chunk) });
+      });
+      res.once('error', reject);
+    });
+    req.once('error', reject);
+    req.end();
+  });
+}
+
+test('GET /api/events requires the bearer header once AUTH_TOKEN is set', async () => {
+  const { server, db, port } = await makeTestServer();
+  const previous = process.env.AUTH_TOKEN;
+  process.env.AUTH_TOKEN = 'events-token';
+  try {
+    // The stream is an /api read like any other: no header, no stream.
+    const refused = await rawFetch('/api/events', { port });
+    assert.equal(refused.status, 401);
+    assert.equal(refused.headers['content-type'], 'application/json');
+    assert.equal(refused.headers['cache-control'], undefined);
+
+    // A token in the URL is not a way around it, and the refusal never echoes
+    // the value back.
+    const queryOnly = await rawFetch('/api/events?token=events-token', { port });
+    assert.equal(queryOnly.status, 401);
+    assert.ok(!queryOnly.body.includes('events-token'));
+
+    // Refused with a valid header too: copying an old URL must not work.
+    const both = await rawFetch('/api/events?token=events-token', {
+      port, headers: { Authorization: 'Bearer events-token' },
+    });
+    assert.equal(both.status, 400);
+    assert.match(JSON.parse(both.body).error, /not accepted in the URL/);
+    assert.ok(!both.body.includes('events-token'));
+
+    const accepted = await openEventStream(port, { Authorization: 'Bearer events-token' });
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.headers['content-type'], 'text/event-stream');
+    assert.match(accepted.first, /^retry: 3000/);
+  } finally {
+    closeSseClients();
+    if (previous === undefined) delete process.env.AUTH_TOKEN;
+    else process.env.AUTH_TOKEN = previous;
+    await closeServer({ server, db });
+  }
+});
+
+test('GET /api/events refuses a URL token even with authentication disabled', async () => {
+  const { server, db, port } = await makeTestServer();
+  const previous = process.env.AUTH_TOKEN;
+  delete process.env.AUTH_TOKEN;
+  try {
+    for (const path of ['/api/events?token=shout-me-not', '/api/events?token=']) {
+      const res = await rawFetch(path, { port });
+      assert.equal(res.status, 400);
+      assert.match(JSON.parse(res.body).error, /not accepted in the URL/);
+      assert.ok(!res.body.includes('shout-me-not'));
+    }
+
+    // A token-free local install still gets its stream, and it asks for no
+    // credential of its own.
+    const accepted = await openEventStream(port);
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.headers['content-type'], 'text/event-stream');
+  } finally {
+    closeSseClients();
+    if (previous === undefined) delete process.env.AUTH_TOKEN;
+    else process.env.AUTH_TOKEN = previous;
+    await closeServer({ server, db });
+  }
+});
+
 test('GET /api/workers/stale returns workers older than maxAge', async () => {
   const { server, db, port } = await makeTestServer();
   try {
