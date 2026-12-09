@@ -35,7 +35,7 @@ function versionReport() {
 function openDaemon({ spawnImpl = spawn, timeoutMs = 18000, maxBytes = 1024 * 1024 } = {}) {
   // The control socket speaks WebSocket, not the stdio JSON-lines protocol.
   // Load only at explicit opt-in, using the already installed reviewed library.
-  if (require('ws/package.json').version !== '8.21.3') throw new Error('native-transport-version-unsupported');
+  if (require('ws/package.json').version !== '8.23.1') throw new Error('native-transport-version-unsupported');
   const WebSocket = require('ws');
   const { Duplex } = require('node:stream');
   const child = spawnImpl('codex', ['app-server', 'proxy'], { stdio: ['pipe', 'pipe', 'ignore'] });

@@ -126,14 +126,21 @@ test('standalone render writes a snapshot and embeds it in the trend', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-render-home-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.cpSync(path.join(ROOT, 'testdata', 'home'), dir, { recursive: true });
+  const snapshots = path.join(dir, 'data', 'snapshots');
+  fs.mkdirSync(snapshots);
+  const older = { date: '2020-01-01', totalSpend: 10 };
+  const newer = { date: '2020-01-03', totalSpend: 20 };
+  fs.writeFileSync(path.join(snapshots, `${newer.date}.json`), JSON.stringify(newer));
+  fs.writeFileSync(path.join(snapshots, '2020-01-02.json'), '{');
+  fs.writeFileSync(path.join(snapshots, `${older.date}.json`), JSON.stringify(older));
   execFileSync(process.execPath, [path.join(ROOT, 'src', 'roi-tracker', 'render-html.js')], {
     env: { ...process.env, AGENTQ_HOME: dir },
   });
   const html = fs.readFileSync(path.join(dir, 'data', 'roi-dashboard.html'), 'utf8');
   const out = JSON.parse(html.match(/^const DATA = (.+);$/m)[1]);
   const date = out.generatedAt.slice(0, 10);
-  const snapshot = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'snapshots', `${date}.json`), 'utf8'));
-  assert.deepEqual(out.trend, [snapshot]);
+  const snapshot = JSON.parse(fs.readFileSync(path.join(snapshots, `${date}.json`), 'utf8'));
+  assert.deepEqual(out.trend, [older, newer, snapshot]);
   assert.equal(snapshot.totalSpend, out.usage.total);
   assert.ok(!fs.existsSync(path.join(dir, 'data', 'roi-output.json')));
 });
@@ -182,6 +189,65 @@ test('a registered model pricing alias does not create another usage row', () =>
   assert.equal(modelSpendCents, Math.round(out.usage.total * 100));
 });
 
+test('a normalized-key collision attributes usage to exactly one scored row', (t) => {
+  const { loadRequiredRoiConfig } = require('../src/lib/home.js');
+  const previousHome = process.env.AGENTQ_HOME;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-collision-home-'));
+  t.after(() => {
+    process.env.AGENTQ_HOME = previousHome;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.cpSync(path.join(ROOT, 'testdata', 'home'), dir, { recursive: true });
+
+  // Two registry IDs that normalize to the same join key ('atlas-mini').
+  const inputsPath = path.join(dir, 'data', 'benchmark-inputs.json');
+  const inputs = JSON.parse(fs.readFileSync(inputsPath, 'utf8'));
+  const registry = inputs.models.find(row => row.model === 'acme/atlas-mini');
+  const clone = { ...registry, model: 'z-fixture/atlas-mini' };
+  const writeRegistry = models => fs.writeFileSync(inputsPath, JSON.stringify({ ...inputs, models }, null, 2) + '\n');
+
+  // Direct usage under the shared key plus a synthetic model aliased onto it.
+  fs.writeFileSync(path.join(dir, 'data', 'usage-imports', 'collision-fixture.json'), JSON.stringify({
+    usageSchemaVersion: 1,
+    hostname: 'collision-host',
+    generatedAt: '2026-06-30T18:00:00.000Z',
+    since: '20260601',
+    providerUsageSource: 'pi',
+    providerUsageRecords: [
+      { model: 'atlas-mini', pathId: 'go', cost: 2.5, tokens: 1000, inputTokens: 600, outputTokens: 400 },
+      { model: 'fixture-collision-alias', pathId: 'go', cost: 1.25, tokens: 500, inputTokens: 300, outputTokens: 200 },
+    ],
+  }), { flag: 'wx' });
+
+  process.env.AGENTQ_HOME = dir;
+  const config = loadRequiredRoiConfig();
+  const aliasConfig = {
+    ...config,
+    modelPriceAliases: { ...config.modelPriceAliases, 'fixture-collision-alias': 'atlas-mini' },
+  };
+  const combinedUsage = {
+    cost: 3.75, tokens: 1500, inputTokens: 900, outputTokens: 600, cacheReadTokens: 0, cacheWriteTokens: 0,
+  };
+
+  for (const models of [[...inputs.models, clone], [clone, ...inputs.models]]) {
+    writeRegistry(models);
+    const out = run(aliasConfig);
+    const owner = out.models.find(row => row.model === 'acme/atlas-mini');
+    const other = out.models.find(row => row.model === 'z-fixture/atlas-mini');
+    assert.ok(owner && other, 'both benchmark rows survive the collision');
+    // The smallest full registry ID owns the key regardless of registry order.
+    assert.deepEqual(owner.usage, combinedUsage);
+    assert.equal(other.usage, null);
+    assert.equal(owner.capTax, other.capTax);
+    assert.equal(owner.capHobby, other.capHobby);
+    // The alias must not reappear as its own unregistered usage row.
+    assert.ok(!out.models.some(row => row.model === 'fixture-collision-alias'));
+    assert.equal(out.models.filter(row => row.model.endsWith('atlas-mini')).length, 2);
+    const modelSpendCents = out.models.reduce((total, row) => total + Math.round((row.usage?.cost || 0) * 100), 0);
+    assert.equal(modelSpendCents, Math.round(out.usage.total * 100));
+  }
+});
+
 test('isStaleSnapshot is false when a machine collected data on the snapshot date', () => {
   const stale = isStaleSnapshot('2026-07-05', [{ host: 'a', generatedAt: '2026-07-05T09:00:00Z' }]);
   assert.equal(stale, false);
@@ -199,8 +265,9 @@ test('isStaleSnapshot is true when there is no usage source at all', () => {
 
 test('isStaleSnapshot uses the freshest of multiple machines', () => {
   const machines = [
+    { host: 'b', generatedAt: '2026-07-04T22:30:00-02:00' }, // July 5 in UTC.
+    { host: 'bad', generatedAt: 'not a timestamp' },
     { host: 'a', generatedAt: '2026-07-03T00:00:00Z' },
-    { host: 'b', generatedAt: '2026-07-05T00:00:00Z' },
   ];
   assert.equal(isStaleSnapshot('2026-07-05', machines), false);
 });
@@ -231,6 +298,31 @@ test('date filtering falls back to complete model records when provider attribut
     200,
   );
   assert.equal(value, 80);
+});
+
+test('date filtering prefers provider rows at 95% coverage and excludes the end date', () => {
+  const startDate = '2026-06-10';
+  const endDate = '2026-07-10';
+  const path = { id: 'renewed-plan', sourcePath: 'original-plan', startDate, endDate, costModels: ['atlas-'] };
+  const modelRows = [startDate, endDate].map(date => ({ date, model: 'atlas-large', cost: 50 }));
+  const providerRows = [
+    { date: startDate, pathId: 'original-plan', cost: 19 },
+    { date: endDate, pathId: 'original-plan', cost: 76 },
+  ];
+  assert.equal(dateFilteredValueRun(modelRows, providerRows, {}, path, 100), 20);
+  providerRows[1].cost = 75;
+  assert.equal(dateFilteredValueRun(modelRows, providerRows, {}, path, 100), 50);
+});
+
+test('date filtering works with dated provider rows and no model rows', () => {
+  const path = { id: 'go', startDate: '20260601', costModels: ['atlas-'] };
+  const rows = [
+    { date: '2026-05-01', pathId: 'go', cost: 75 },
+    { date: '2026-06-01', pathId: 'go', cost: 25 },
+  ];
+  assert.equal(dateFilteredValueRun([], rows, {}, path, 200), 50);
+  assert.equal(dateFilteredValueRun(undefined, rows, {}, { ...path, startDate: '20260701' }, 200), 0);
+  assert.equal(dateFilteredValueRun([], [], {}, path, 200), null);
 });
 
 test('date filtering ignores date-less usage records in the split ratio', () => {
@@ -382,6 +474,37 @@ test('readMachineData skips corrupt bundles and reports reconciliation errors', 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('readMachineData falls back for absent and empty usage-imports directories', (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'pipeline-discovery-'));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const absent = path.join(parent, 'absent');
+  const empty = path.join(parent, 'empty');
+  fs.mkdirSync(empty);
+
+  const absentResult = readMachineData(absent);
+  const emptyResult = readMachineData(empty);
+  // A never-created or empty directory is normal: both are "no imports" and
+  // select the same legacy/no-import fallback rather than a partial read.
+  assert.deepEqual(absentResult, emptyResult);
+  assert.equal(absentResult.reconciliation.source, 'none');
+  assert.equal(absentResult.reconciliation.bundleCount, 0);
+  assert.equal(absentResult.reconciliation.skippedBundleCount, 0);
+  assert.deepEqual(absentResult.reconciliation.errors, []);
+});
+
+test('readMachineData reports a usage-imports path that is not a directory', (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'pipeline-discovery-'));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const notDirectory = path.join(parent, 'not-a-directory');
+  fs.writeFileSync(notDirectory, 'not a directory');
+
+  assert.throws(() => readMachineData(notDirectory), (error) => {
+    assert.match(error.message, /not-a-directory/);
+    assert.equal(error.cause?.code, 'ENOTDIR');
+    return true;
+  });
 });
 
 test('pipeline and CSV agree on the provider token-coverage boundary', (t) => {

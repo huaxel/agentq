@@ -75,6 +75,6 @@
   "dependencies": {
     "@juanbenjumea/pi-provider-usage-fetcher": "^0.3.6",
     "tokscale": "^4.13.0",
-    "ws": "8.21.3"
+    "ws": "8.23.1"
   }
 }

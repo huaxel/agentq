@@ -45,6 +45,15 @@ function requireFact(store, id) {
 }
 
 /**
+ * A fact that already carries a tombstone or an outgoing link is retired and
+ * cannot take part in a new transition. Verified against the file on disk, not
+ * the loaded copy, so a long-lived process cannot reverse a link it has not seen.
+ */
+function isInactive(record) {
+  return Boolean(record.tombstoned) || Boolean(record.superseded_by);
+}
+
+/**
  * Mark `oldId` as superseded by `newId`. Both files move, and the event log
  * records when, so as-of queries can tell the two states apart.
  */
@@ -54,14 +63,19 @@ function setSupersession(store, oldId, newId, options) {
   const newFact = requireFact(store, newId);
   if (oldId === newId) throw new Error('a fact cannot supersede itself');
 
-  const oldData = Object.assign({}, freshen(oldFact), {
+  const oldRecord = freshen(oldFact);
+  const newRecord = freshen(newFact);
+  if (isInactive(oldRecord)) throw new Error('cannot supersede inactive source fact: ' + oldId);
+  if (isInactive(newRecord)) throw new Error('cannot use inactive replacement fact: ' + newId);
+
+  const oldData = Object.assign({}, oldRecord, {
     tombstoned: true,
     tombstone_reason: 'superseded',
     superseded_by: newId,
   });
-  const supersedes = new Set(freshen(newFact).supersedes || []);
+  const supersedes = new Set(newRecord.supersedes || []);
   supersedes.add(oldId);
-  const newData = Object.assign({}, freshen(newFact), { supersedes: [...supersedes].sort() });
+  const newData = Object.assign({}, newRecord, { supersedes: [...supersedes].sort() });
 
   writeArtifactFile(oldFact.file, oldData);
   writeArtifactFile(newFact.file, newData);

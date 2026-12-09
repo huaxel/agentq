@@ -22,10 +22,11 @@ const { buildEconomics } = require('./economics.js');
 const { buildScores } = require('./score.js');
 const { buildValues } = require('./values.js');
 const { modelKey } = require('../lib/model-key.js');
+const { tryReadJson } = require('../lib/load.js');
 const { agentqHome, homeDataPath, homeLoad, homeLoadOptional, loadRequiredRoiConfig, loadRoiConfig } = require('../lib/home.js');
 const { validateConfig, configWarnings } = require('../lib/validate-config.js');
 const { underwaterAlerts, breakEven } = require('../lib/alerts.js');
-const { round2 } = require('./pipeline-util.js');
+const { date8, round2 } = require('./pipeline-util.js');
 const {
   mergeUsageModel,
   addUsageTotals,
@@ -44,7 +45,6 @@ const {
 
 const load = homeLoad;
 const loadOptional = homeLoadOptional;
-const snapDir = () => homeDataPath('snapshots');
 
 function run(configOverride) {
   // A missing user setup is the common first-run failure. Say which file is
@@ -69,23 +69,14 @@ function run(configOverride) {
   // (understating covered/roi) while the rollup, using the correct shorter
   // window, reports the opposite verdict for the same subscription.
   const globalMonths = windowMonths(machine.machines);
-  let paths = config.paths.map(p => ({ ...p, valueRun: machine.valueRun[p.id] ?? null, months: subMonths(p, globalMonths) }));
-
-  // For paths with startDate + costModels, recompute valueRun filtered by date
-  // range so subscription changes (e.g. Claude Max → Pro) split usage correctly.
-  const dateFiltered = {};
-  for (const p of paths) {
-    if (!p.startDate) continue;
-    const filtered = dateFilteredValueRun(machine.usageRecords, machine.pathUsageRecords, machine.usageByModel, p, machine.valueRun[p.id]);
-    if (filtered != null) dateFiltered[p.id] = filtered;
-  }
-  if (Object.keys(dateFiltered).length) {
-    paths = paths.map(p => ({
-      ...p,
-      valueRun: dateFiltered[p.id] !== undefined ? dateFiltered[p.id] : p.valueRun,
-    }));
-    console.error(`  date-range valueRun applied for: ${Object.keys(dateFiltered).join(', ')}`);
-  }
+  const filteredPaths = [];
+  const paths = config.paths.map(p => {
+    const valueRun = machine.valueRun[p.id] ?? null;
+    const filtered = dateFilteredValueRun(machine.usageRecords, machine.pathUsageRecords, machine.usageByModel, p, valueRun);
+    if (filtered != null) filteredPaths.push(p.id);
+    return { ...p, valueRun: filtered ?? valueRun, months: subMonths(p, globalMonths) };
+  });
+  if (filteredPaths.length) console.error(`  date-range valueRun applied for: ${filteredPaths.join(', ')}`);
   const { rows: economics, effMults } = buildEconomics(paths);
 
   // Attach app-reported quota (rate-limit windows) and a break-even hint
@@ -115,7 +106,17 @@ function run(configOverride) {
   const usageByModel = machine.usageByModel;
 
   // Trim to a renderer-friendly shape.
-  const seenModelKeys = new Set(scored.map(row => modelKey(row.model)));
+  // modelKey() is a join key, not a unique registry ID: two registry rows can
+  // normalize together. Elect one owner per key (smallest full ID, code-unit
+  // order) so a shared key's usage is attributed once. That tie-break is
+  // accounting only — not a preference about which model is the real provider.
+  const usageOwners = new Map();
+  for (const row of scored) {
+    const k = modelKey(row.model);
+    const owner = usageOwners.get(k);
+    if (!owner || row.model < owner.model) usageOwners.set(k, row);
+  }
+  const seenModelKeys = new Set(usageOwners.keys());
   const registeredKeys = new Set(seenModelKeys);
   const usageShape = u => ({ cost: round2(u.cost || 0), tokens: u.tokens, inputTokens: u.inputTokens || 0, outputTokens: u.outputTokens || 0, cacheReadTokens: u.cacheReadTokens || 0, cacheWriteTokens: u.cacheWriteTokens || 0 });
   // Resolve aliased pricing/usage keys (e.g. umans/* -> base model).
@@ -139,10 +140,15 @@ function run(configOverride) {
   const models = scored.map(r => {
     const k = modelKey(r.model);
     const pp = pricing?.models?.[resolveKey(k)];
-    let u = usageByModel[k];
-    for (const aliasKey of usageAliasesByTarget.get(k) || []) {
-      const aliasUsage = usageByModel[aliasKey];
-      if (aliasUsage) u = u ? addUsageTotals({ ...u }, aliasUsage) : aliasUsage;
+    // Identity, not key equality: on a normalized-key collision only the
+    // elected row may join this key's direct and aliased usage.
+    const ownsUsage = usageOwners.get(k) === r;
+    let u = ownsUsage ? usageByModel[k] : undefined;
+    if (ownsUsage) {
+      for (const aliasKey of usageAliasesByTarget.get(k) || []) {
+        const aliasUsage = usageByModel[aliasKey];
+        if (aliasUsage) u = u ? addUsageTotals({ ...u }, aliasUsage) : aliasUsage;
+      }
     }
     return {
       model: r.model,
@@ -229,11 +235,12 @@ function run(configOverride) {
 // yesterday's (or older) numbers wearing today's date. Recorded rather than
 // hidden, so a poisoned "flat" day is distinguishable from a genuinely idle one.
 function isStaleSnapshot(date, machines) {
-  const freshestAt = (machines || [])
-    .map(m => Date.parse(m.generatedAt || ''))
-    .filter(Number.isFinite)
-    .sort((a, b) => b - a)[0];
-  return !Number.isFinite(freshestAt) || new Date(freshestAt).toISOString().slice(0, 10) !== date;
+  let freshestAt = -Infinity;
+  for (const machine of machines || []) {
+    const timestamp = Date.parse(machine.generatedAt || '');
+    if (timestamp > freshestAt) freshestAt = timestamp;
+  }
+  return !Number.isFinite(freshestAt) || date8(freshestAt) !== date;
 }
 
 // Append today's compact snapshot (one per day, overwritten) and return the
@@ -249,7 +256,7 @@ function snapshotAndTrend(out) {
     stale,
     paths: out.economics.map(p => ({ id: p.id, name: p.name, roi: p.roi, effMult: p.effMult, status: p.status })),
   };
-  const dir = snapDir();
+  const dir = homeDataPath('snapshots');
   try {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, `${date}.json`), JSON.stringify(snap, null, 2) + '\n');
@@ -258,12 +265,7 @@ function snapshotAndTrend(out) {
   }
   let files = [];
   try { files = fs.readdirSync(dir).filter(f => /^\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort(); } catch { /* none */ }
-  const trend = [];
-  for (const f of files) {
-    const s = (() => { try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { return null; } })();
-    if (s) trend.push(s);
-  }
-  return trend;
+  return files.map(file => tryReadJson(path.join(dir, file))).filter(Boolean);
 }
 
 // Usage models that are intentionally not scorable against the benchmark

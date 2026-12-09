@@ -9,12 +9,12 @@ FROM node:22-alpine
 RUN apk add --no-cache git ca-certificates wget
 
 WORKDIR /app
-COPY . .
 
-# Prune anything the .dockerignore missed
-RUN rm -rf test scripts *.md justfile pi-issue.sh claude-issue.sh pi-task.sh claude-task.sh *.xlsx osxphotos_crash.log jules_test.txt 2>/dev/null; \
-    find . -name \*.test.js -o -name \*.spec.js | xargs rm -f 2>/dev/null; \
-    chown -R node:node /app
+# Copy only the inputs the viewer reads, matching the .dockerignore allowlist:
+# the sources it requires and the tracked method defaults. Owned by node here,
+# so no post-copy chown or prune runs over a wide context.
+COPY --chown=node:node src/ ./src/
+COPY --chown=node:node config/defaults/ ./config/defaults/
 
 ENV PORT=8088 HOST=0.0.0.0 REFRESH_MINUTES=30 GIT_PULL=0
 

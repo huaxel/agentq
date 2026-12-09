@@ -139,7 +139,13 @@ append-only in spirit:
 
 - **Supersede.** `kf supersede old --with new` marks the old fact `tombstoned` with reason
   `superseded`, links both directions, and records a `supersede` event with a timestamp.
-  The old statement stays readable, because past decisions were made under it.
+  The old statement stays readable, because past decisions were made under it. Both ends
+  must still be active: a fact that already carries a tombstone or an outgoing
+  `superseded_by` link is refused as `cannot supersede inactive source fact: id` or
+  `cannot use inactive replacement fact: id`, and neither file nor the event log is
+  written, so a reversal cannot retire a superseded pair into a cycle. Eligibility is
+  about those recorded links, not dates: a replacement whose `valid_from` lies in the
+  future is allowed and simply produces a gap until that date arrives.
 - **Tombstone.** `kf tombstone f --reason wrong|retention` removes authority while keeping
   the record and the reason. `retention` is the compliance path: a source deletion no
   longer silently leaves knowledge behind.

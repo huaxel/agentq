@@ -13,6 +13,7 @@ const {
   hasUsableTokscaleResult,
   assignRecordIds,
 } = require('../src/roi-tracker/collect/machine.js');
+const { writeUsageBundle, readUsageBundle } = require('../src/roi-tracker/usage-bundle.js');
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'collect-machine-'));
@@ -192,4 +193,79 @@ test('freshEnough still honors max-age for a matching since window', () => {
 
   assert.equal(freshEnough(bundlePath, 15, '20260501', 'ccusage'), false, 'stale by age even with a matching window');
   assert.equal(freshEnough(bundlePath, 120, '20260501', 'ccusage'), true, 'fresh enough within a longer max-age');
+});
+
+// A zero-cost bundle is still real usage, so publication must accept it.
+function fixtureBundle(overrides = {}) {
+  return {
+    usageSchemaVersion: 1,
+    hostname: 'fixture-host',
+    generatedAt: '2026-01-01T00:00:00.000Z',
+    since: '20260101',
+    valueRunSource: 'ccusage',
+    valueRun: { '/work/alpha': 0 },
+    usageByModel: { 'claude-sonnet-4': { cost: 0, tokens: 0 } },
+    usageRecords: [{ date: '2026-01-01', model: 'claude-sonnet-4', agent: 'claude', cost: 0 }],
+    providerUsageRecords: [],
+    ...overrides,
+  };
+}
+
+test('writeUsageBundle publishes a complete bundle and preserves the previous mode', () => {
+  const dir = tmpdir();
+  const target = path.join(dir, 'fixture-host.json');
+  fs.writeFileSync(target, '{"valueRun": {"stale": 1}}\n');
+  fs.chmodSync(target, 0o600);
+
+  const bundle = fixtureBundle();
+  writeUsageBundle(target, bundle);
+
+  assert.deepEqual(readUsageBundle(target), bundle, 'published bundle round-trips through the reader');
+  assert.equal(fs.statSync(target).mode & 0o777, 0o600, 'existing permission bits survive replacement');
+  assert.deepEqual(fs.readdirSync(dir), ['fixture-host.json'], 'no staging entry remains');
+
+  const fresh = path.join(dir, 'fresh-host.json');
+  writeUsageBundle(fresh, bundle);
+  assert.deepEqual(readUsageBundle(fresh), bundle, 'a missing target is created');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['fixture-host.json', 'fresh-host.json']);
+});
+
+test('writeUsageBundle rejects invalid and empty candidates without touching the previous bytes', () => {
+  const dir = tmpdir();
+  const target = path.join(dir, 'fixture-host.json');
+  const original = '{"valueRun": {"stale": 1}}\n';
+  fs.writeFileSync(target, original);
+
+  const invalid = fixtureBundle({ usageRecords: [{ date: '2026-01-01' }] }); // no model
+  assert.throws(() => writeUsageBundle(target, invalid), /invalid usage bundle/);
+  assert.equal(fs.readFileSync(target, 'utf8'), original, 'invalid shape leaves the old bundle intact');
+  assert.deepEqual(fs.readdirSync(dir), ['fixture-host.json']);
+
+  const empty = fixtureBundle({ valueRun: {}, usageByModel: {}, usageRecords: [], providerUsageRecords: [] });
+  assert.throws(() => writeUsageBundle(target, empty), /empty usage bundle/);
+  assert.equal(fs.readFileSync(target, 'utf8'), original, 'empty candidate leaves the old bundle intact');
+  assert.deepEqual(fs.readdirSync(dir), ['fixture-host.json']);
+});
+
+test('writeUsageBundle keeps the previous bundle and clears staging when the rename fails', t => {
+  const dir = tmpdir();
+  const target = path.join(dir, 'fixture-host.json');
+  const original = '{"valueRun": {"stale": 1}}\n';
+  fs.writeFileSync(target, original);
+
+  const bundle = fixtureBundle();
+  let staged = null;
+  t.mock.method(fs, 'renameSync', () => {
+    // Pre-publication state: old bytes still in place, candidate fully staged.
+    assert.equal(fs.readFileSync(target, 'utf8'), original);
+    const staging = fs.readdirSync(dir).filter(name => name !== 'fixture-host.json');
+    assert.equal(staging.length, 1, 'exactly one staging directory exists before publication');
+    staged = JSON.parse(fs.readFileSync(path.join(dir, staging[0], 'bundle'), 'utf8'));
+    throw Object.assign(new Error('rename blocked'), { code: 'EIO' });
+  });
+
+  assert.throws(() => writeUsageBundle(target, bundle), /rename blocked/);
+  assert.deepEqual(staged, bundle, 'the staged file parsed to the candidate');
+  assert.equal(fs.readFileSync(target, 'utf8'), original, 'failed publication leaves the old bundle intact');
+  assert.deepEqual(fs.readdirSync(dir), ['fixture-host.json'], 'staging is cleaned up');
 });

@@ -283,25 +283,12 @@ function readMachineData(dir, { config, pricing = loadOptional('data/pricing.jso
 }
 
 /**
- * For paths with startDate (and optionally endDate), recompute valueRun by
- * filtering usageRecords by date range. Uses the path's `costModels` array
- * (model name prefixes like ["claude-"]) to determine which models belong to
- * this path. For each matching model, computes the proportion of its cost that
- * falls within [startDate, endDate) from usageRecords, then applies that
- * proportion to the model's mutually-exclusive total from usageByModel.
- *
- * Falls back to the pre-computed valueRun for paths without costModels or
- * when usage data is unavailable.
- *
- * @param {Array}  usageRecords  Per-date, per-model cost records
- * @param {Object} usageByModel  Mutually-exclusive per-model totals
- * @param {Object} path          Config path entry (may have startDate/endDate/costModels)
- * @param {number} valueRunTotal Pre-computed total valueRun for this path
- * @returns {number|null}        Date-filtered valueRun, or null if can't compute
+ * Apply the fraction of recorded spend within [startDate, endDate) to the
+ * path's authoritative value-run total. Use model prefixes only when provider
+ * attribution is incomplete. Return null if no dated split can be computed.
  */
 function dateFilteredValueRun(usageRecords, pathUsageRecords, usageByModel, path, valueRunTotal) {
-  if (!path.startDate) return null;  // no date range — can't filter
-  if (!usageRecords || !usageRecords.length) return null;
+  if (!path.startDate) return null;
 
   // filterStartDate overrides startDate for the filtering window, while
   // startDate continues to drive the duration (subMonths) calculation.
@@ -315,78 +302,39 @@ function dateFilteredValueRun(usageRecords, pathUsageRecords, usageByModel, path
     ? `${endRaw.slice(0, 4)}-${endRaw.slice(4, 6)}-${endRaw.slice(6, 8)}`
     : null;
 
-  // Strategy A: use provider-attributed records (pathUsageRecords) when they
-  // cover the path completely. This is the most accurate source when available,
-  // since the scanner records the actual provider/path on each turn.
-  // Records must carry ISO dates: a placeholder like 'unknown' would compare
-  // true against any window start ('u' > '2') and corrupt the split.
-  const isDated = r => typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(r.date);
+  // Reject placeholder dates: they sort after any ISO start date.
+  function datedSpend(records, matches) {
+    let total = 0;
+    let inWindow = 0;
+    for (const row of records) {
+      if (typeof row.date !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(row.date) || !matches(row)) continue;
+      const cost = row.cost || 0;
+      total += cost;
+      if (row.date >= startDate && (!endDate || row.date < endDate)) inWindow += cost;
+    }
+    return { total, inWindow };
+  }
+
   const pathId = path.sourcePath || path.id;
-  const pathRecs = (pathUsageRecords || []).filter(r => r.pathId === pathId && isDated(r));
-
-  let providerTotal = 0;
-  let providerDateTotal = 0;
-  for (const rec of pathRecs) {
-    const cost = rec.cost || 0;
-    providerTotal += cost;
-    if (rec.date >= startDate && (!endDate || rec.date < endDate)) {
-      providerDateTotal += cost;
-    }
-  }
-
-  // Strategy B: use dated model records for paths with model patterns. This is
-  // also the recovery path for partial provider attribution: a machine can
-  // contribute Claude usageRecords without emitting providerUsageRecords (for
-  // example, an older host collector), and using only the rows that happened
-  // to have path metadata distorts subscription date splits.
+  const provider = datedSpend(pathUsageRecords || [], row => row.pathId === pathId);
   const patterns = (path.costModels || []).map(p => p.toLowerCase());
-  const matchingModels = Object.keys(usageByModel).filter(k =>
-    patterns.some(p => k.toLowerCase().startsWith(p))
-  );
-  const modelRecs = patterns.length
-    // Skip date-less records: a null date would inflate modelTotal while
-    // never matching the window, silently skewing the split — the same
-    // reason Strategy A inputs are pre-filtered to dated records upstream.
-    // Non-ISO placeholders ('unknown') are rejected too: they collate above
-    // any window start and would corrupt the split in the other direction.
-    ? usageRecords.filter(rec => isDated(rec) && patterns.some(p => String(rec.model || '').toLowerCase().startsWith(p)))
-    : [];
-  let modelTotal = 0;
-  let modelDateTotal = 0;
-  for (const rec of modelRecs) {
-    const cost = rec.cost || 0;
-    modelTotal += cost;
-    if (rec.date >= startDate && (!endDate || rec.date < endDate)) {
-      modelDateTotal += cost;
-    }
-  }
+  const matchesModel = model => {
+    const key = String(model || '').toLowerCase();
+    return patterns.some(pattern => key.startsWith(pattern));
+  };
+  const model = patterns.length
+    ? datedSpend(usageRecords || [], row => matchesModel(row.model))
+    : { total: 0, inWindow: 0 };
 
-  // Prefer the dated model source when provider records are materially
-  // incomplete. Do not merely check for zero rows: partial attribution is the
-  // dangerous case because it silently produces plausible but wrong splits.
-  const providerIncomplete = modelTotal > 0 && providerTotal < modelTotal * 0.95;
-  if (pathRecs.length > 0 && !providerIncomplete) {
-    if (providerTotal === 0) return null;
-    const reference = (valueRunTotal != null) ? valueRunTotal : providerTotal;
-    return round2(reference * (providerDateTotal / providerTotal));
+  // Prefer model dates when only a subset of usage has provider attribution.
+  if (model.total > 0 && provider.total < model.total * 0.95) {
+    const matchedTotal = valueRunTotal ?? Object.entries(usageByModel)
+      .reduce((sum, [key, usage]) => sum + (matchesModel(key) ? usage?.cost || 0 : 0), 0);
+    const reference = valueRunTotal ?? (matchedTotal || model.total);
+    return round2(reference * (model.inWindow / model.total));
   }
-
-  if (modelTotal > 0) {
-    const matchedUsageByModelTotal = matchingModels.reduce((s, k) => s + (usageByModel[k]?.cost || 0), 0);
-    // valueRunTotal is already the authoritative aggregate when available.
-    // If it is absent, model records still provide a usable reference even if
-    // usageByModel is incomplete for a newly introduced Claude model.
-    const reference = (valueRunTotal != null)
-      ? valueRunTotal
-      : (matchedUsageByModelTotal || modelTotal);
-    return round2(reference * (modelDateTotal / modelTotal));
-  }
-
-  // Provider records remain the final fallback for paths without model-name
-  // patterns (for example, a provider whose models are not uniquely named).
-  if (providerTotal === 0) return null;
-  const reference = (valueRunTotal != null) ? valueRunTotal : providerTotal;
-  return round2(reference * (providerDateTotal / providerTotal));
+  if (provider.total === 0) return null;
+  return round2((valueRunTotal ?? provider.total) * (provider.inWindow / provider.total));
 }
 
 module.exports = {

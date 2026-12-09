@@ -36,7 +36,7 @@ const { fetchAndAggregateAsync } = require('./usage.js');
 const { agentqHome, homeDataPath, homeLoadOptional, loadRoiConfig } = require('../../lib/home.js');
 const { parseSinceArg: parseSince } = require('../../lib/since.js');
 const { round2 } = require('../pipeline-util.js');
-const { readUsageBundle, hasBundleUsage } = require('../usage-bundle.js');
+const { readUsageBundle, hasBundleUsage, writeUsageBundle } = require('../usage-bundle.js');
 const { tokensOf } = require('../usage-tokens.js');
 
 
@@ -368,7 +368,9 @@ async function main(argv = process.argv.slice(2)) {
   // the same scan as usageByModel (skip the additive merge — no double count).
   if (usedTokscale) bundle.providerUsageSource = 'tokscale';
 
-  fs.writeFileSync(bundlePath, JSON.stringify(bundle, null, 2) + '\n');
+  // Publish only a validated complete bundle, so an interruption leaves the
+  // previous good bundle in place instead of a truncated one.
+  writeUsageBundle(bundlePath, bundle);
   console.error(`wrote ${rel} — host ${hostname}, ` +
     `${Object.keys(perPath).length} paths, ${Object.keys(usageByModel).length} models`);
 

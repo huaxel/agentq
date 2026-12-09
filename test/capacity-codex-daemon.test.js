@@ -136,6 +136,16 @@ test('parent requires successful bounded helper output and withholds diagnostics
   assert.equal(called[1][0], '/repo/bin/capacity-codex-daemon.js'); assert.equal(called[2].timeout, 25000); assert.equal(called[2].maxBuffer, 65536);
   assert.deepEqual(fetchNativeDaemon('/repo', { run: () => ({ status: 0, stdout: '{"state":"unknown"}' }) }), { state: 'unknown' });
 });
+test('mismatched installed transport version fails before spawning a proxy', () => {
+  const metadata = require('ws/package.json'); const reviewed = metadata.version;
+  assert.equal(reviewed, '8.23.1');
+  try {
+    metadata.version = '0.0.0-inert'; let spawned = false;
+    assert.throws(() => openDaemon({ spawnImpl: () => { spawned = true; throw new Error('private-sentinel'); } }), { message: 'native-transport-version-unsupported' });
+    assert.equal(spawned, false);
+  } finally { metadata.version = reviewed; }
+  assert.equal(require('ws/package.json').version, reviewed);
+});
 test('offline, merge and unsupported daemon options fail before collecting anything', () => {
   for (const args of [['--offline', '--native-daemon', 'codex'], ['--merge', 'unused', '--native-daemon', 'codex'], ['--native-daemon', 'copilot']]) assert.throws(() => main(args));
 });

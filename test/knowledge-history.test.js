@@ -50,6 +50,14 @@ function makeStore(options) {
       verified_at: '2026-11-20',
     },
   };
+  if (opts.third) {
+    const extra = opts.third === true ? {} : opts.third;
+    files['artifacts/facts/f3.json'] = factDisk(
+      'f3',
+      'ARR is MRR times fourteen',
+      Object.assign({ recorded_at: '2026-09-01' }, extra),
+    );
+  }
   for (const [rel, data] of Object.entries(files)) {
     const file = path.join(root, rel);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -61,6 +69,32 @@ function makeStore(options) {
     fs.writeFileSync(path.join(dir, 'events.jsonl'), opts.events.map((e) => JSON.stringify(e)).join('\n') + '\n');
   }
   return loadStore(root);
+}
+
+/** Raw bytes of every file under the store, so a refusal can be checked without trusting the cache. */
+function snapshotTree(root) {
+  const seen = {};
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else seen[path.relative(root, full)] = fs.readFileSync(full).toString('base64');
+    }
+  };
+  walk(root);
+  return seen;
+}
+
+/** Attempt a mutation and return the error plus the store bytes before and after it. */
+function attempt(store, fn) {
+  const before = snapshotTree(store.root);
+  let error = null;
+  try {
+    fn();
+  } catch (thrown) {
+    error = thrown;
+  }
+  return { before, after: snapshotTree(store.root), error };
 }
 
 test('supersession keeps the old entry and links both directions', () => {
@@ -81,6 +115,88 @@ test('supersession refuses non-facts and self-reference', () => {
   const store = makeStore();
   assert.throws(() => history.setSupersession(store, 'report', 'f2'), /not a fact/);
   assert.throws(() => history.setSupersession(store, 'f1', 'f1'), /cannot supersede itself/);
+});
+
+test('supersession refuses to reverse an existing link through a stale store view', (t) => {
+  const store = makeStore();
+  t.after(() => fs.rmSync(store.root, { recursive: true, force: true }));
+  history.setSupersession(store, 'f1', 'f2', { at: '2026-06-01T00:00:00Z' });
+
+  const { before, after, error } = attempt(store, () =>
+    history.setSupersession(store, 'f2', 'f1', { at: '2026-06-02T00:00:00Z' }),
+  );
+
+  assert.ok(error, 'reversing a supersession must be refused');
+  assert.match(error.message, /inactive replacement fact: f1/);
+  assert.deepEqual(after, before, 'a refused reversal writes nothing');
+});
+
+test('supersession refuses an already superseded source and keeps its link', (t) => {
+  const store = makeStore({ third: true });
+  t.after(() => fs.rmSync(store.root, { recursive: true, force: true }));
+  history.setSupersession(store, 'f1', 'f2', { at: '2026-06-01T00:00:00Z' });
+
+  const { before, after, error } = attempt(store, () =>
+    history.setSupersession(store, 'f1', 'f3', { at: '2026-06-02T00:00:00Z' }),
+  );
+
+  assert.ok(error, 'a retired source must be refused');
+  assert.match(error.message, /inactive source fact: f1/);
+  assert.deepEqual(after, before, 'a refused source writes nothing');
+  const oldData = JSON.parse(fs.readFileSync(path.join(store.root, 'artifacts', 'facts', 'f1.json'), 'utf8'));
+  assert.equal(oldData.superseded_by, 'f2', 'the original outgoing link survives');
+});
+
+test('supersession refuses a tombstoned replacement that has no link of its own', (t) => {
+  const store = makeStore();
+  t.after(() => fs.rmSync(store.root, { recursive: true, force: true }));
+  history.tombstone(store, 'f2', { reason: 'wrong', at: '2026-05-01T00:00:00Z' });
+
+  const { before, after, error } = attempt(store, () =>
+    history.setSupersession(store, 'f1', 'f2', { at: '2026-06-01T00:00:00Z' }),
+  );
+
+  assert.ok(error, 'a tombstoned replacement must be refused');
+  assert.match(error.message, /inactive replacement fact: f2/);
+  assert.deepEqual(after, before);
+  const logged = fs.readFileSync(path.join(store.root, 'events', 'events.jsonl'), 'utf8');
+  assert.match(logged, /"type":"tombstone"/);
+  assert.ok(!logged.includes('"type":"supersede"'), 'no supersede event was appended');
+});
+
+test('supersession refuses a replacement with an outgoing link but no tombstone flag', (t) => {
+  const store = makeStore({ third: { superseded_by: 'f2' } });
+  t.after(() => fs.rmSync(store.root, { recursive: true, force: true }));
+  const legacy = JSON.parse(fs.readFileSync(path.join(store.root, 'artifacts', 'facts', 'f3.json'), 'utf8'));
+  assert.equal(legacy.tombstoned, undefined, 'the fixture carries only the outgoing link');
+
+  const { before, after, error } = attempt(store, () =>
+    history.setSupersession(store, 'f1', 'f3', { at: '2026-06-01T00:00:00Z' }),
+  );
+
+  assert.ok(error, 'the outgoing link alone makes a replacement ineligible');
+  assert.match(error.message, /inactive replacement fact: f3/);
+  assert.deepEqual(after, before);
+  assert.ok(!fs.existsSync(path.join(store.root, 'events', 'events.jsonl')), 'no event log was created');
+});
+
+test('a chain of supersessions keeps both directions and leaves only the last live', (t) => {
+  const store = makeStore({ third: true });
+  t.after(() => fs.rmSync(store.root, { recursive: true, force: true }));
+  history.setSupersession(store, 'f1', 'f2', { at: '2026-06-01T00:00:00Z' });
+  history.setSupersession(loadStore(store.root), 'f2', 'f3', { at: '2026-09-02T00:00:00Z' });
+
+  const reloaded = loadStore(store.root);
+  const f1 = reloaded.artifacts.get('f1').data;
+  const f2 = reloaded.artifacts.get('f2').data;
+  const f3 = reloaded.artifacts.get('f3').data;
+  assert.equal(f1.superseded_by, 'f2');
+  assert.equal(f2.superseded_by, 'f3');
+  assert.equal(f2.tombstoned, true);
+  assert.deepEqual(f2.supersedes, ['f1']);
+  assert.deepEqual(f3.supersedes, ['f2']);
+  assert.deepEqual(history.asOf(reloaded, 'arr-definition', '2026-07-01').map((f) => f.id), ['f2']);
+  assert.deepEqual(history.asOf(reloaded, 'arr-definition', '2026-10-01').map((f) => f.id), ['f3']);
 });
 
 test('a tombstone needs a known reason and keeps the record', () => {

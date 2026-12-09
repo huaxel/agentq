@@ -1,32 +1,27 @@
-.git
-node_modules
-.env
-.env.local
-.env.*.local
-*.key
-*.pem
+# Deny by default: the build context is an allowlist of image inputs.
+# A file enters the context only when an exception below names it. Deleting a
+# file in a later layer is not a correction — it must never be copied at all.
+**
 
-# User home data is supplied via AGENTQ_HOME at runtime.
-data/
+# Viewer source: the CommonJS entry point and everything it requires.
+!src/
+!src/**
 
-# Keep only the tracked method defaults from config/.
-config/*
+# Config: the tracked method defaults only. The bare `config/**` after the
+# parent exception is deliberate — `!config/` alone would also re-include the
+# siblings of `defaults/`, including private setup files.
+!config/
+config/**
 !config/defaults/
 !config/defaults/**
 
-# generated outputs (rebuilt at runtime)
-docs/
-
-# dev/test stuff — not needed in the container
-test/
-scripts/
-/tmp
-*.md
-justfile
-pi-issue.sh
-claude-issue.sh
-pi-task.sh
-claude-task.sh
-*.xlsx
-osxphotos_crash.log
-jules_test.txt
+# Never ship these classes, even inside an allowed subtree. Last match wins, so
+# these trailing exclusions override the broad exceptions above.
+**/.git
+**/.git/**
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/node_modules
+**/node_modules/**

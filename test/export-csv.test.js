@@ -137,6 +137,34 @@ test('readDailySources rejects invalid bundle numbers before exporting', (t) => 
   assert.throws(() => readDailySources([], {}, dir), /bad-host\.json: usageRecords contains a non-finite numeric field/);
 });
 
+test('readDailySources treats absent and empty usage-imports directories as no imports', (t) => {
+  const { join } = require('node:path');
+  const parent = fs.mkdtempSync(join(os.tmpdir(), 'csv-discovery-'));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const absent = join(parent, 'absent');
+  const empty = join(parent, 'empty');
+  fs.mkdirSync(empty);
+
+  for (const dir of [absent, empty]) {
+    const out = readDailySources([], {}, dir);
+    assert.deepEqual(out.rows, []);
+  }
+});
+
+test('readDailySources reports a usage-imports path that is not a directory', (t) => {
+  const { join } = require('node:path');
+  const parent = fs.mkdtempSync(join(os.tmpdir(), 'csv-discovery-'));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const notDirectory = join(parent, 'not-a-directory');
+  fs.writeFileSync(notDirectory, 'not a directory');
+
+  assert.throws(() => readDailySources([], {}, notDirectory), (error) => {
+    assert.match(error.message, /not-a-directory/);
+    assert.equal(error.cause?.code, 'ENOTDIR');
+    return true;
+  });
+});
+
 test('readDailySources does not duplicate covered Claude provider rows in pathRows', () => {
   const dir = fs.mkdtempSync(require('node:path').join(os.tmpdir(), 'csv-imports-'));
   try {

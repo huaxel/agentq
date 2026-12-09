@@ -1,11 +1,21 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
 const { readJson } = require('../lib/load.js');
 
+// A missing or never-created imports directory is normal: single-machine setups
+// fall back to legacy local files. A directory that exists but cannot be
+// enumerated is a discovery failure and must not look like "no imports".
 function listUsageBundles(dir) {
-  try { return fs.readdirSync(dir).filter(file => file.endsWith('.json')); }
-  catch { return []; }
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw new Error(`could not list usage bundles in ${dir}: ${err.message}`, { cause: err });
+  }
+  return entries.filter(file => file.endsWith('.json'));
 }
 
 function readUsageBundle(fullPath) {
@@ -52,4 +62,49 @@ function hasBundleUsage(bundle) {
     Object.keys(bundle.usageByModel ?? {}).length || Object.keys(bundle.valueRun ?? {}).length);
 }
 
-module.exports = { listUsageBundles, readUsageBundle, hasBundleUsage };
+/** Permission bits of the file we are about to replace, or null for a new one. */
+function existingTargetMode(fullPath) {
+  let stat;
+  try { stat = fs.lstatSync(fullPath); }
+  catch (err) {
+    // A missing target is the only case we create fresh: the staged file then
+    // keeps the umask-dependent mode writeFileSync would have used.
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!stat.isFile()) throw new Error(`refusing to replace non-regular usage bundle ${fullPath}`);
+  return stat.mode & 0o7777;
+}
+
+/**
+ * Publish a bundle atomically: a reader sees either the previous complete
+ * bundle or the new complete one, never a half-written file. Staging happens in
+ * a sibling directory so the rename stays inside one filesystem, and the
+ * temporary name never ends in `.json` so listUsageBundles ignores it.
+ *
+ * Validation runs before anything touches the disk, so a rejected candidate
+ * cannot damage the bundle already on disk.
+ *
+ * This is atomic visibility, not durability: last successful rename wins and
+ * nothing here survives a power loss.
+ */
+function writeUsageBundle(fullPath, bundle) {
+  const error = bundleShapeError(bundle);
+  if (error) throw new Error(`invalid usage bundle ${fullPath}: ${error}`);
+  if (!hasBundleUsage(bundle)) throw new Error(`refusing to publish an empty usage bundle ${fullPath}`);
+
+  const payload = `${JSON.stringify(bundle, null, 2)}\n`;
+  const staging = fs.mkdtempSync(path.join(path.dirname(fullPath), '.usage-bundle-'));
+  try {
+    const staged = path.join(staging, 'bundle');
+    fs.writeFileSync(staged, payload);
+    const mode = existingTargetMode(fullPath);
+    if (mode !== null) fs.chmodSync(staged, mode);
+    fs.renameSync(staged, fullPath);
+  } finally {
+    // Cleanup must never turn a published bundle into a reported failure.
+    try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+  }
+}
+
+module.exports = { listUsageBundles, readUsageBundle, hasBundleUsage, writeUsageBundle };

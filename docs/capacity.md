@@ -270,7 +270,7 @@ receive it or local credentials.
 The CLI and running daemon must report the reviewed **0.156.0** protocol version;
 the initialized connection's user agent is checked again against restart races.
 These checks are compatibility guards, **not binary attestation**. The control
-socket uses WebSocket, not stdio JSON lines. The already locked `ws` 8.21.3
+socket uses WebSocket, not stdio JSON lines. The already locked `ws` 8.23.1
 library is declared explicitly and version-guarded; optional native addons are
 disabled in the helper. Its custom connection is the proxy's stdio, with no
 TCP listener or DNS connection. Redirects and compression are disabled. Handshake
