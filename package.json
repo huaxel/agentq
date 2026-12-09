@@ -65,7 +65,7 @@
     "build": "npm run pipeline && npm run render && npm run export-csv",
     "collect-tokscale": "node src/roi-tracker/collect/tokscale.js",
     "golden:refresh": "npm run verify -- --refresh",
-    "clean": "rm -f data/roi-output.json data/ccagg-by-model.csv data/ccagg-by-model-path.csv data/ccagg-daily.csv docs/roi-dashboard.html",
+    "clean": "node scripts/clean-generated.js",
     "docker-build": "docker build -t sub-roi-dashboard .",
     "docker-up": "docker compose up --build -d",
     "docker-down": "docker compose down",

@@ -4,8 +4,9 @@
  * pipeline JSON. Inlines the data so the output is a single self-contained
  * file openable via file:// (no server, no build).
  *
- * Usage: node src/render-html.js   # reads data/roi-output.json (or runs the
- *                                  # pipeline if missing) -> docs/roi-dashboard.html
+ * Usage: node src/roi-tracker/render-html.js
+ *        # reads <home>/data/roi-output.json (or runs the pipeline if missing)
+ *        # -> <home>/data/roi-dashboard.html
  */
 const fs = require('fs');
 const path = require('path');

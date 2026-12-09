@@ -120,7 +120,7 @@ shared with the orchestrator, dashboard and MCP server. Task ids are UUIDs;
 `--id` accepts a unique prefix. A legacy `data/agentq.log` can be imported with
 `npm run agentq -- import-log --log data/agentq.log`.
 
-`--model auto` is routed at execution time from `config/runnables.json`, ROI
+`--model auto` is routed at execution time from `$AGENTQ_HOME/config/runnables.json`, ROI
 scores, and quota freshness (`--tier small|medium|big`, default `medium`).
 Unknown or stale quota never counts as available, and an unroutable `auto` job
 fails with its rejection reasons instead of falling back. Git jobs run in
@@ -210,7 +210,7 @@ npm run verify:fixtures # check the synthetic golden regression in testdata/home
 
 # Optional aliases
 just ci
-make help
+just --list          # every alias (thin wrappers over the npm scripts)
 ```
 
 `npm run typecheck` is two scoped gates, not a whole-tree TypeScript port.

@@ -4,8 +4,8 @@ description: Interact with the agentq repo — a capacity-aware coding-agent dis
 metadata:
   version: 2.0
   repo: agentq
-  pathMap: config/roi.config.json
-  quotaData: data/quota.json
+  pathMap: <home>/config/roi.config.json
+  quotaData: <home>/data/quota.json
 ---
 
 # agentq repo guide
@@ -49,7 +49,7 @@ metadata:
 
 This repo contains two tightly coupled subsystems:
 
-1. **Subscription ROI tracker** — collects live model pricing, your actual usage, and benchmark scores into a self-contained HTML dashboard (`docs/roi-dashboard.html`).
+1. **Subscription ROI tracker** — collects live model pricing, your actual usage, and benchmark scores into a self-contained HTML dashboard (`<home>/data/roi-dashboard.html`).
 2. **agentq / orchestrator** — a small autonomous-agent primitive that turns GitHub issues into sequential `pi` headless runs with durable logs, worktrees, and a quota-aware model picker.
 
 ### Layout
@@ -64,10 +64,29 @@ This repo contains two tightly coupled subsystems:
 | `src/interfaces/http/` | HTTP orchestrator server, routes and dashboard |
 | `src/interfaces/mcp/` | stdio MCP server and tools |
 | `src/lib/` | Shared helpers: model key normalization, config/validation, quota parsing, pi session scanner |
-| `config/roi.config.json` | Single source of truth for scoring weights, path economics, provider/agent mappings |
-| `data/` | Canonical JSON data files (gitignored outputs live here too) |
+| `config/defaults/` | Tracked method defaults: `roi.json` scoring weights and partitions, Claude job permissions |
+| `examples/home/config/` | Fictional setup that `agentq home init` copies |
 | `bin/` | Scripts for cron, tier updates, model resolution |
-| `docs/` | Architecture docs and generated dashboard |
+| `docs/` | Architecture docs |
+
+### Where your data lives
+
+`src/lib/home.js` is the single source of runtime paths. Everything personal
+lives outside the checkout, in the *home*, written `<home>` below:
+`$AGENTQ_HOME` if set, else `${XDG_CONFIG_HOME}/agentq`, else
+`~/.config/agentq`. Nothing falls back to the repository, so a fresh clone
+cannot read someone else's data.
+
+| Path | Holds |
+|---|---|
+| `<home>/config/roi.config.json` | Your setup: subscriptions, fees, path economics, provider/agent mappings, aliases |
+| `<home>/config/runnables.json` | The model paths you can actually run |
+| `<home>/config/execution-paths.json` | Machine/harness inventory |
+| `<home>/data/` | Usage bundles, quota, prices, benchmark registry, snapshots, dashboard, CSVs, SQLite queue, worktrees |
+
+`agentq home init` creates `<home>/config` and `<home>/data` and seeds the
+config files from `examples/home/config/`. `agentq home` prints the resolved
+home and which config files exist.
 
 ### Key stack
 
@@ -94,8 +113,8 @@ This collects usage if the local bundle is stale, refreshes pricing, runs the pi
 | `npm run refresh:fresh` | Force usage collection now |
 | `npm run refresh:quick` | Skip pricing and reuse a matching bundle for 60 min |
 | `npm run pipeline` | Recompute scores from existing data files |
-| `npm run render` | Regenerate `docs/roi-dashboard.html` from `data/roi-output.json` |
-| `npm run export-csv` | Produce `data/ccagg-by-model.csv` and `data/ccagg-daily.csv` |
+| `npm run render` | Regenerate `<home>/data/roi-dashboard.html` from `<home>/data/roi-output.json` |
+| `npm run export-csv` | Produce `<home>/data/ccagg-by-model.csv`, `ccagg-by-model-path.csv` and `ccagg-daily.csv` |
 
 ### Multi-machine usage
 
@@ -107,13 +126,13 @@ npm run collect:sync                    # explicit commit + push when wanted
 npm run refresh -- --no-collect
 ```
 
-The pipeline sums all `data/usage-imports/*.json` bundles. **Do not delete other hosts' bundles.** Git synchronization is off by default; only `--sync-git`, `collect:sync`, or `refresh:sync` may commit and push.
+The pipeline sums all `<home>/data/usage-imports/*.json` bundles. **Do not delete other hosts' bundles.** Git synchronization is off by default; only `--sync-git`, `collect:sync`, or `refresh:sync` may commit and push — and they commit inside the home, when the home is itself a git repository.
 
 ### Benchmark data
 
-- `data/benchmark-inputs.json` is the maintained benchmark registry.
+- `<home>/data/benchmark-inputs.json` is the maintained benchmark registry.
 - An ignored root `ModelBenchmark_v4.xlsx` is an optional editing bridge for `npm run export`; it is not required to build.
-- Formula logic lives in `config/roi.config.json` + `src/roi-tracker/score.js` and `values.js`.
+- Formula logic lives in `src/roi-tracker/score.js` and `values.js`; the weights are `config/defaults/roi.json` merged with `<home>/config/roi.config.json`.
 - Golden fidelity runs automatically inside `npm run check` (`npm run verify` standalone also works).
 - After deliberate registry edits (new/corrected benchmark rows), re-freeze the snapshot with `npm run golden:refresh`.
 
@@ -205,8 +224,8 @@ Or use the skill helper:
 | `src/lib/quota-resolver.js` | CLI + module: resolves tiers through the routing core |
 | `src/core/auto-model.js` | Shared `resolveAutoModel()` for `--model auto` |
 | `src/core/snapshot.js` | Catalog + capacity + `recommend()` used by every interface |
-| `config/runnables.json` | Runnable universe: model id → quota path |
-| `data/quota.json` | Live quota headroom data (generated by `npm run collect-quota`) |
+| `<home>/config/runnables.json` | Runnable universe: model id → quota path |
+| `<home>/data/quota.json` | Live quota headroom data (generated by `npm run collect-quota`) |
 | `bin/update-subagent-models.sh` | Writes pi subagent overrides |
 | `bin/update-workflow-tiers.sh` | Writes `~/.pi/workflows/model-tiers.json` |
 | `bin/resolve-model.sh` | Shell-friendly wrapper around quota-resolver.js |
@@ -326,7 +345,7 @@ npm run agentq -- drain --stop-when 'all tests pass'
 npm run agentq -- import-usage
 
 # Import a legacy JSONL event log (one-shot, idempotent)
-npm run agentq -- import-log --log data/agentq.log
+npm run agentq -- import-log --log <home>/data/agentq.log
 ```
 
 ### Jules session management
@@ -341,10 +360,10 @@ npm run agentq -- jules-sessions
 
 ### Important conventions
 
-- **The database is the queue.** `data/orchestrator.sqlite` (`--db`/`AGENTQ_DB`) is shared by local mode, the orchestrator, the dashboard and the MCP server. Read `tasks`/`task_events` with `sqlite3`; the old `data/agentq.log` is imported once with `import-log`.
+- **The database is the queue.** `<home>/data/orchestrator.sqlite` (`--db`/`AGENTQ_DB`) is shared by local mode, the orchestrator, the dashboard and the MCP server. Read `tasks`/`task_events` with `sqlite3`; the old `<home>/data/agentq.log` is imported once with `import-log`.
 - **Jobs default to untrusted.** Requires `--trusted`, `--sandbox <wrap>`, or `--allow-untrusted` at run time.
-- **Worktrees are isolated.** Each git job runs in `data/worktrees/job-<task-id>/` on branch `agentq/job-<task-id>`.
-- **`--model auto`** resolves at run time via `data/quota.json`. Cheapest model with headroom wins.
+- **Worktrees are isolated.** Each git job runs in `<home>/data/worktrees/job-<task-id>/` (beside the queue database) on branch `agentq/job-<task-id>`.
+- **`--model auto`** resolves at run time via `<home>/data/quota.json`. Cheapest model with headroom wins.
 - **Task ids are UUIDs.** `--id` and `--depends-on` accept a full id or a unique prefix of at least 6 characters.
 - **Dependencies** set via `--depends-on ID[,ID...]`. Blocked jobs skipped until prerequisites succeed.
 - **Usage** is written to `usage_records` in the queue DB on completion.
@@ -463,7 +482,7 @@ npm run build      # Build dashboard (if applicable)
 ### Testing
 
 - `npm test` covers config validation, model-key normalization, source merging, agentq execution, orchestrator HTTP, and ROI scoring.
-- If you change `config/roi.config.json`, also run `npm run verify`.
+- If you change `<home>/config/roi.config.json`, also run `npm run verify`.
 
 ### Code style
 
@@ -474,24 +493,34 @@ npm run build      # Build dashboard (if applicable)
 
 ## Data Files Reference
 
+Every path in this table starts at the home described in
+[Where your data lives](#where-your-data-lives); none of them is in the
+checkout.
+
 | File | Purpose | Editable? |
 |---|---|---|
-| `config/roi.config.json` | Scoring weights, paths, provider/agent mappings, model aliases | Yes — run tests + verify after |
-| `data/pricing.json` | Live list prices | No — generated |
-| `data/usage-by-model.json` | Aggregated usage from ccusage | No — generated |
-| `data/usage-imports/<host>.json` | Per-machine usage bundles | Generated, then intentionally tracked for private multi-machine sync |
-| `data/quota.json` | Rate-limit / quota headroom | No — generated by `npm run collect-quota` |
-| `data/value-run.json` | Per-path value run | No — generated |
-| `data/benchmark-inputs.json` | Maintained benchmark registry | Yes — run tests + verify after scoring edits |
-| `data/roi-output.json` | Canonical pipeline output | No — generated |
-| `data/orchestrator.sqlite` | Agentq queue: tasks, events, usage (shared with the orchestrator) | No — use the CLI |
+| `<home>/config/roi.config.json` | Your setup: subscriptions, fees, paths, provider/agent mappings, model aliases, plus overrides of the `config/defaults/roi.json` weights | Yes — run tests + verify after |
+| `<home>/config/runnables.json` | The model paths you can run | Yes |
+| `<home>/data/pricing.json` | Live list prices | No — generated |
+| `<home>/data/usage-by-model.json` | Aggregated usage from ccusage | No — generated |
+| `<home>/data/usage-imports/<host>.json` | Per-machine usage bundles | Generated, then committed by `--sync-git` for private multi-machine sync |
+| `<home>/data/quota.json` | Rate-limit / quota headroom | No — generated by `npm run collect-quota` |
+| `<home>/data/value-run.json` | Per-path value run | No — generated |
+| `<home>/data/benchmark-inputs.json` | Maintained benchmark registry | Yes — run tests + verify after scoring edits |
+| `<home>/data/roi-output.json` | Canonical pipeline output | No — generated |
+| `<home>/data/roi-dashboard.html` | Rendered dashboard (`npm run render`) | No — generated |
+| `<home>/data/ccagg-*.csv` | Model/path/daily exports (`npm run export-csv`) | No — generated |
+| `<home>/data/orchestrator.sqlite` | Agentq queue: tasks, events, usage (shared with the orchestrator) | No — use the CLI |
+
+`npm run clean` lists the regenerable files among these and deletes them only
+with `--yes`; the queue, usage bundles, quota and prices are never targets.
 
 ---
 
 ## Security Notes
 
 - `agentq` and `pi-task.sh` execute `pi` headless with full user rights. Treat task text as **untrusted code**.
-- Never commit `AUTH_TOKEN`, API keys, or `data/orchestrator.sqlite` (all gitignored by default).
+- Never commit `AUTH_TOKEN`, API keys, or the queue database (`<home>/data/orchestrator.sqlite`), which also holds usage records; it lives outside the checkout.
 - The Docker dashboard is read-only without auth and binds host loopback by default. Use `tailscale serve` rather than adding a public bind; set `REFRESH_TOKEN` for remote mutations.
 - Jobs default to **untrusted** — do not casually bypass the trust gate.
 
@@ -500,10 +529,10 @@ npm run build      # Build dashboard (if applicable)
 ## Common Agent Mistakes to Avoid
 
 1. **Running `npm run agentq` without reading the trust/sandbox implications.** Jobs default untrusted; `run-next` refuses them unless `--allow-untrusted` or `--sandbox` is supplied.
-2. **Deleting other hosts' `data/usage-imports/*.json` files.** The pipeline sums them.
-3. **Editing `data/*.json` outputs by hand** (unless they're config files like `config/roi.config.json`).
-4. **Treating `data/agentq.log` as the queue.** It is a legacy JSONL log; the queue is `data/orchestrator.sqlite`. Import once with `import-log`.
-5. **Committing generated artifacts.** The dashboard (`docs/roi-dashboard.html`) and CSVs are built products.
+2. **Deleting other hosts' `<home>/data/usage-imports/*.json` files.** The pipeline sums them.
+3. **Editing `<home>/data/*.json` outputs by hand** (unless they're config files like `<home>/config/roi.config.json`).
+4. **Treating `<home>/data/agentq.log` as the queue.** It is a legacy JSONL log; the queue is `<home>/data/orchestrator.sqlite`. Import once with `import-log`.
+5. **Committing generated artifacts.** The dashboard (`<home>/data/roi-dashboard.html`) and CSVs live in the home, not the checkout.
 6. **Confusing legacy overrides with Shepherdr.** Inspect `node bin/capacity.js` for current facts; do not rewrite Shepherdr profiles as a routing step.
 
 ---
@@ -513,6 +542,6 @@ npm run build      # Build dashboard (if applicable)
 - For ROI commands: `docs/roi-tracker.md`.
 - For agentq commands: `docs/agentq.md`.
 - For data architecture: `docs/data-pipeline.md` and [references/PIPELINE-DATA.md](references/PIPELINE-DATA.md).
-- For scoring formulas: `src/roi-tracker/score.js`, `src/roi-tracker/economics.js`, and `config/roi.config.json`.
+- For scoring formulas: `src/roi-tracker/score.js`, `src/roi-tracker/economics.js`, the weights in `config/defaults/roi.json`, and `<home>/config/roi.config.json`.
 - For agentq internals: `src/runners/execute.js` and `src/queue/sources.js`.
 - For model tiers: [references/MODEL-TIERS.md](references/MODEL-TIERS.md).

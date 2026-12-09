@@ -50,7 +50,7 @@ test('package.json owns the docker and clean entry points', () => {
   assert.equal(pkg.scripts['docker-up'], 'docker compose up --build -d');
   assert.equal(pkg.scripts['docker-down'], 'docker compose down');
   assert.match(pkg.scripts['docker-logs'], /^docker compose logs/);
-  assert.match(pkg.scripts.clean, /^rm -f /);
+  assert.equal(pkg.scripts.clean, 'node scripts/clean-generated.js');
 });
 
 test('every justfile recipe is a thin alias for an npm command', () => {

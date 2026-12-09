@@ -156,7 +156,7 @@ async function main(argv = process.argv.slice(2)) {
   await runAsync('pipeline.js');
   console.error('› rendering dashboard…');
   await runAsync('render-html.js');
-  console.error('✓ refreshed — open docs/roi-dashboard.html');
+  console.error('✓ refreshed — open <home>/data/roi-dashboard.html');
   reportAlerts(argv.includes('--strict'));
 }
 
