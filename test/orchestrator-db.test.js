@@ -10,7 +10,7 @@ const { execFileSync } = require('node:child_process');
 
 const { openDb, initSchema, createTask: createRawTask, claimNextTask, completeTask,
   failTask, getTask, listTasks, countByStatus, listTaskEvents,
-  listDependencies, registerWorker, listWorkers, heartbeatWorker, renewTaskLease,
+  listDependencies, registerWorker, listWorkers, heartbeatWorker, renewTaskClaimLease,
   setRateLimit, getRateLimits, leaseResource, releaseLease,
   releaseLeasesForTask, getActiveLeases,
   getUsageByTask, getTotalUsage, recoverExpiredTasks, migrateAgentqLog,
@@ -922,19 +922,21 @@ test('recoverExpiredTasks resets stale running tasks to pending', () => {
   } finally { closeDb({ db }); }
 });
 
-test('renewTaskLease keeps a long-running, still-heartbeating task from being recovered', () => {
+test('renewTaskClaimLease keeps a long-running, still-heartbeating claim from being recovered', () => {
   const { db } = makeDb();
   try {
     const task = createTask(db, { kind: 'prompt', prompt: 'long task' });
+    const claim = claimNextTask(db, 'worker-1', {});
+    assert.ok(claim);
     // Claim-time lease has already elapsed (simulates a job that outlives
     // the fixed 1h claim window), but the worker is still alive and heartbeating.
     db.prepare(`
-      UPDATE tasks SET status = 'running', claimed_by = 'worker-1',
-        lease_expires_at = '2020-01-01T00:00:00.000Z', started_at = '2020-01-01T00:00:00.000Z'
+      UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00.000Z',
+        started_at = '2020-01-01T00:00:00.000Z'
       WHERE id = ?
     `).run(task.id);
 
-    renewTaskLease(db, 'worker-1');
+    assert.equal(renewTaskClaimLease(db, task.id, 'worker-1', claim.claim_token), true);
 
     const result = recoverExpiredTasks(db, 60);
     assert.equal(result.recovered, 0);
@@ -945,17 +947,62 @@ test('renewTaskLease keeps a long-running, still-heartbeating task from being re
   } finally { closeDb({ db }); }
 });
 
-test('renewTaskLease only touches tasks claimed by that worker', () => {
+test('renewTaskClaimLease renews the rate leases the claim took, for the same window', () => {
   const { db } = makeDb();
   try {
-    const task = createTask(db, { kind: 'prompt', prompt: 'other worker task' });
+    setRateLimit(db, { provider: 'prov', metric: 'requests', limit_val: 10 });
+    const task = createTask(db, { kind: 'prompt', prompt: 'metered', provider: 'prov' });
+    const claim = claimNextTask(db, 'worker-1', {});
+    assert.ok(claim);
+    db.prepare("UPDATE rate_leases SET expires_at = '2020-01-01T00:00:00.000Z' WHERE task_id = ?").run(task.id);
+
+    assert.equal(renewTaskClaimLease(db, task.id, 'worker-1', claim.claim_token, 90), true);
+
+    const lease = db.prepare('SELECT expires_at FROM rate_leases WHERE task_id = ?').get(task.id);
+    const minutes = (Date.parse(lease.expires_at) - Date.now()) / 60_000;
+    assert.ok(minutes > 85 && minutes <= 90, `rate lease renewed for ${Math.round(minutes)}min, expected ~90min`);
+  } finally { closeDb({ db }); }
+});
+
+test('renewTaskClaimLease never renews a claim that belongs to another worker, proof or task', () => {
+  const { db } = makeDb();
+  try {
+    setRateLimit(db, { provider: 'prov', metric: 'requests', limit_val: 10 });
+    const task = createTask(db, { kind: 'prompt', prompt: 'fenced', provider: 'prov' });
+    const claim = claimNextTask(db, 'worker-1', {});
+    assert.ok(claim);
     db.prepare(`
-      UPDATE tasks SET status = 'running', claimed_by = 'worker-2',
-        lease_expires_at = '2020-01-01T00:00:00.000Z'
+      UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00.000Z',
+        started_at = '2020-01-01T00:00:00.000Z'
       WHERE id = ?
     `).run(task.id);
+    db.prepare("UPDATE rate_leases SET expires_at = '2020-01-01T00:00:00.000Z' WHERE task_id = ?").run(task.id);
 
-    renewTaskLease(db, 'worker-1'); // a different worker's heartbeat
+    // Same worker, stale proof; another worker with the real proof; a real
+    // proof for a different task id. None of them is this claim.
+    assert.equal(renewTaskClaimLease(db, task.id, 'worker-1', 'stale-proof'), false);
+    assert.equal(renewTaskClaimLease(db, task.id, 'worker-2', claim.claim_token), false);
+    assert.equal(renewTaskClaimLease(db, 'no-such-task', 'worker-1', claim.claim_token), false);
+
+    const updated = getTask(db, task.id);
+    assert.equal(updated.lease_expires_at, '2020-01-01T00:00:00.000Z');
+    assert.equal(updated.last_heartbeat_at, null);
+    const lease = db.prepare('SELECT expires_at FROM rate_leases WHERE task_id = ?').get(task.id);
+    assert.equal(lease.expires_at, '2020-01-01T00:00:00.000Z');
+  } finally { closeDb({ db }); }
+});
+
+test('renewTaskClaimLease needs every part of the fence, not a weaker one', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'no partial fence' });
+    const claim = claimNextTask(db, 'worker-1', {});
+    assert.ok(claim);
+    db.prepare("UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(task.id);
+
+    assert.equal(renewTaskClaimLease(db, task.id, 'worker-1', ''), false);
+    assert.equal(renewTaskClaimLease(db, task.id, '', claim.claim_token), false);
+    assert.equal(renewTaskClaimLease(db, '', 'worker-1', claim.claim_token), false);
 
     const updated = getTask(db, task.id);
     assert.equal(updated.lease_expires_at, '2020-01-01T00:00:00.000Z');

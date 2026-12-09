@@ -87,12 +87,66 @@ function sendError(res, msg, status = 400) {
   sendJson(res, { error: msg }, status);
 }
 
-function boundedQueryInt(params, name, fallback, max, min = 0) {
-  const raw = params.get(name);
+function boundedInt(raw, fallback, max, min = 0) {
   if (raw == null || raw === '') return fallback;
   const value = Number(raw);
   if (!Number.isFinite(value) || !Number.isInteger(value)) return fallback;
   return Math.min(max, Math.max(min, value));
+}
+
+function boundedQueryInt(params, name, fallback, max, min = 0) {
+  return boundedInt(params.get(name), fallback, max, min);
+}
+
+// The claim proof travels as a request header, never in a body or a query
+// string: the body is persisted as the task's result and copied into the audit
+// event, and a URL lands in access logs. Mirrored by the client in
+// src/queue/worker.js (CLAIM_PROOF_HEADER); both sides move together.
+const CLAIM_PROOF_HEADER = 'x-agentq-claim-token';
+
+const MAX_HEARTBEAT_CLAIMS = 32;
+const MAX_LEASE_MINUTES = 24 * 60;
+
+// A task row as every read and mutation view presents it: the claim proof is
+// issued once, in the successful claim response, and is absent everywhere
+// else. Deleting the key (rather than nulling it) keeps a claimed row
+// indistinguishable from an unclaimed one on every other surface.
+function publicTask(task) {
+  if (!task || typeof task !== 'object') return task;
+  const projected = { ...task };
+  delete projected.claim_token;
+  return projected;
+}
+
+/**
+ * The claims a heartbeat asks to renew: one exact task, the proof issued with
+ * that claim, and the lease length it was taken with. Absent or empty `claims`
+ * means the beat is worker presence only and renews nothing.
+ * @throws {Error} with statusCode 400 when the shape is not that protocol
+ */
+function heartbeatClaims(body) {
+  const claims = body.claims;
+  if (claims == null) return [];
+  const invalid = (why) => {
+    const err = new Error(`heartbeat claims: ${why}`);
+    err.statusCode = 400;
+    return err;
+  };
+  if (!Array.isArray(claims)) throw invalid('expected an array');
+  if (claims.length > MAX_HEARTBEAT_CLAIMS) throw invalid(`at most ${MAX_HEARTBEAT_CLAIMS} entries`);
+  return claims.map((claim) => {
+    if (!claim || typeof claim !== 'object' || Array.isArray(claim)) {
+      throw invalid('each entry must be an object');
+    }
+    const taskId = typeof claim.task_id === 'string' ? claim.task_id.trim() : '';
+    const claimToken = typeof claim.claim_token === 'string' ? claim.claim_token.trim() : '';
+    if (!taskId || !claimToken) throw invalid('each entry needs task_id and claim_token');
+    return {
+      taskId,
+      claimToken,
+      leaseMinutes: boundedInt(claim.lease_minutes, 60, MAX_LEASE_MINUTES, 1),
+    };
+  });
 }
 
 const MAX_JSON_BODY_BYTES = 1_000_000;
@@ -364,14 +418,19 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
 
     if (pathname.match(/^\/api\/workers\/[^/]+\/heartbeat$/) && req.method === 'POST') {
       const id = pathname.split('/')[3];
-      // A live heartbeat proves whatever task this worker currently holds is
-      // still alive — renew its lease so recoverExpiredTasks doesn't re-pend
-      // (and duplicate) a long-running task out from under an active worker.
-      // Workers report the lease length they claimed with; renewing by the
-      // fixed 60-minute default would shrink long claims on the first beat.
-      const leaseMinutes = boundedQueryInt(params, 'leaseMinutes', 60, 24 * 60, 1);
-      dbModule.heartbeatWorker(db, id);
-      dbModule.renewTaskLease(db, id, leaseMinutes);
+      // A beat proves the worker is alive, and renews exactly the claims it
+      // names — each with the proof issued for that claim and the lease length
+      // it was taken with. A beat that names no claim is worker presence only:
+      // it extends no task lease, and carrying a worker id alone is not proof
+      // of holding anything (recoverExpiredTasks must be able to re-pend a
+      // claim whose worker went away, even one this worker id used to hold).
+      try {
+        const claims = heartbeatClaims(await jsonObjectBody(req));
+        dbModule.heartbeatWorker(db, id);
+        for (const claim of claims) {
+          dbModule.renewTaskClaimLease(db, claim.taskId, id, claim.claimToken, claim.leaseMinutes);
+        }
+      } catch (e) { return sendError(res, e.message, e.statusCode || 400); }
       broadcastSse('heartbeat', { worker: id, ts: new Date().toISOString() });
       sendJson(res, { ok: true });
       return;
@@ -415,7 +474,7 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
 
     if (pathname === '/api/tasks/pending-approvals') {
       const limit = boundedQueryInt(params, 'limit', 50, 1000, 1);
-      return sendJson(res, dbModule.listPendingApprovals(db, limit));
+      return sendJson(res, dbModule.listPendingApprovals(db, limit).map(publicTask));
     }
 
     if (pathname.match(/^\/api\/tasks\/[a-f0-9-]+\/approve$/) && req.method === 'POST') {
@@ -473,6 +532,7 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
         } else {
           return sendError(res, 'No valid fields to update (priority, prompt)', 400);
         }
+        task = publicTask(task);
         broadcastSse('task-updated', task);
         return sendJson(res, task);
       } catch (e) { return sendError(res, e.message, e.statusCode || 400); }
@@ -603,7 +663,7 @@ async function handleCreateTask(req, res, db, options = {}) {
     if (body.trust_level === 'untrusted') {
       body.approval_required = 1;
     }
-    const task = dbModule.createTask(db, body);
+    const task = publicTask(dbModule.createTask(db, body));
     broadcastSse('task-created', task);
     res.writeHead(201, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(task));
@@ -614,7 +674,7 @@ function handleGetTask(res, db, id) {
   const task = dbModule.getTask(db, id);
   if (!task) return sendError(res, 'Task not found', 404);
   const events = dbModule.listTaskEvents(db, id);
-  sendJson(res, { ...task, events });
+  sendJson(res, { ...publicTask(task), events });
 }
 
 function handleListTasks(req, res, db, params) {
@@ -622,7 +682,7 @@ function handleListTasks(req, res, db, params) {
   const kind = params.get('kind');
   const limit = boundedQueryInt(params, 'limit', 50, 1000, 1);
   const offset = boundedQueryInt(params, 'offset', 0, 10_000_000, 0);
-  sendJson(res, dbModule.listTasks(db, { status, kind, limit, offset }));
+  sendJson(res, dbModule.listTasks(db, { status, kind, limit, offset }).map(publicTask));
 }
 
 function handleClaimTask(req, res, db, params, resolveAutoModel = null) {
@@ -639,7 +699,11 @@ function handleClaimTask(req, res, db, params, resolveAutoModel = null) {
 
   const task = dbModule.claimNextTask(db, workerId, { kind, model, modelOverride, maxAttempts, resolveAutoModel, leaseMinutes });
   if (!task) { res.writeHead(204); res.end(); return; }
-  broadcastSse('task-claimed', task);
+  // This response is the only place the claim proof is ever issued: the
+  // events, the read views and the exports project it out, and no-store keeps
+  // it out of any cache between here and the worker that must report with it.
+  res.setHeader('Cache-Control', 'no-store');
+  broadcastSse('task-claimed', publicTask(task));
   sendJson(res, task);
 }
 
@@ -652,9 +716,23 @@ async function handleCompleteTask(req, res, db, taskId) {
       err.statusCode = 400;
       throw err;
     }
-    const status = body.status || 'succeeded';
-    dbModule.completeTask(db, taskId, { status, ...body }, { claimedBy: worker });
-    const updated = dbModule.getTask(db, taskId);
+    // The proof, not the worker name, decides which run this report belongs
+    // to: a worker whose claim was re-pended and re-claimed (by itself or by
+    // a peer) must not overwrite the fresher run's result. claim_token and
+    // claimToken are stripped from the body so a caller that sends the proof
+    // in both places still never gets it persisted with the result.
+    const claimToken = typeof req.headers[CLAIM_PROOF_HEADER] === 'string'
+      ? req.headers[CLAIM_PROOF_HEADER].trim()
+      : '';
+    if (!claimToken) {
+      const err = new Error('claim proof is required');
+      err.statusCode = 400;
+      throw err;
+    }
+    const { claim_token: _bodyToken, claimToken: _bodyCamelToken, ...payload } = body;
+    const status = payload.status || 'succeeded';
+    dbModule.completeTask(db, taskId, { status, ...payload }, { claimedBy: worker, claimToken });
+    const updated = publicTask(dbModule.getTask(db, taskId));
     recordCompletionOutcome(db, updated);
     broadcastSse('task-completed', updated);
     sendJson(res, { ok: true });
@@ -701,7 +779,7 @@ async function handleApproveTask(req, res, db, taskId) {
   try {
     const body = await jsonObjectBody(req);
     const approvedBy = body.approved_by || body.approvedBy || 'admin';
-    const task = dbModule.approveTask(db, taskId, approvedBy);
+    const task = publicTask(dbModule.approveTask(db, taskId, approvedBy));
     broadcastSse('task-approved', task);
     sendJson(res, task);
   } catch (e) { sendError(res, e.message, e.statusCode || 400); }
@@ -712,7 +790,7 @@ async function handleRejectTask(req, res, db, taskId) {
     const body = await jsonObjectBody(req);
     const rejectedBy = body.rejected_by || body.rejectedBy || 'admin';
     const reason = body.reason || null;
-    const task = dbModule.rejectTask(db, taskId, rejectedBy, reason);
+    const task = publicTask(dbModule.rejectTask(db, taskId, rejectedBy, reason));
     broadcastSse('task-rejected', task);
     sendJson(res, task);
   } catch (e) { sendError(res, e.message, e.statusCode || 400); }

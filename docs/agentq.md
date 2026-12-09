@@ -1190,7 +1190,7 @@ Important endpoints:
 | `POST` | `/api/tasks/:id/approve` | approve pending work |
 | `POST` | `/api/tasks/:id/reject` | reject pending work |
 | `POST` | `/api/workers` | register a worker |
-| `POST` | `/api/workers/:id/heartbeat` | renew worker/task lease |
+| `POST` | `/api/workers/:id/heartbeat` | renew the claims the beat names |
 | `GET` | `/api/events` | SSE event stream |
 | `GET` | `/api/tasks/export?format=csv` | export task data |
 
@@ -1223,10 +1223,65 @@ empty, `null`, or one carrying userinfo, a path, a query or a fragment — is
 denied rather than compared. Safe methods, and non-browser requests that send
 no fetch metadata, are unaffected.
 
+### Claim proof
+
+A successful claim returns a `claim_token`: the proof that identifies *that*
+claim, not merely the worker holding it. It is issued in the claim response
+alone, with `Cache-Control: no-store`. Every other surface — `GET
+/api/tasks`, `GET /api/tasks/:id`, mutation responses, SSE events, and the
+CSV/JSONL exports — projects it out, so reading a task never yields a proof
+that could report or renew its run.
+
+A result report (`POST /api/tasks/:id/result`) requires both the worker
+identity in the body and the claim's proof in the `X-Agentq-Claim-Token`
+request header, and is accepted only when the running row still matches that
+worker and that exact proof. The state machine that refused a report for a
+different worker now also refuses one for a superseded claim: a run that was
+re-pended and re-claimed (by this worker or a peer) cannot have its result
+overwritten by the older run's report, and the fresher claim's row, result and
+lease stay untouched. The proof is never written to the result, the task
+events or a log — a rejected report still records its `orphaned_completion`
+audit event, without the proof. `OrchestratorWorker` sends that report with
+redirects refused (`redirect: 'error'`), and sends a heartbeat that carries
+claim proofs the same way, so a hop cannot replay a proof at somewhere other
+than the orchestrator it was configured for; a beat holding no claim carries no
+proof and keeps fetch's default. A hand-written client should do the same.
+
+The proof travels in two distinct shapes: the header above for a report, and a
+per-claim entry in the heartbeat's request JSON. A claim response without a
+`claim_token` is not treated as a claim at all: `OrchestratorWorker.claimNext`
+fails rather than tracking or working it, because such a claim can be neither
+renewed nor reported.
+
+A heartbeat renews exactly the claims it names:
+
+```json
+{ "claims": [ { "task_id": "<id>", "claim_token": "<proof>", "lease_minutes": 750 } ] }
+```
+
+Each entry renews its own task lease and the rate-limit leases that task took,
+in one transaction, fenced by task id, worker and proof. `lease_minutes`
+defaults to 60 and is clamped to 24 h. A beat may name at most 32 claims; a
+longer batch is rejected whole (`400`), so `OrchestratorWorker` splits what it
+holds into successive beats of at most 32 and sends them independently — one
+lost beat is silent and does not stop the ones behind it, so the claims in
+those batches are still renewed. An entry without a proof is never sent: the
+server would reject the whole batch over it. A beat with no `claims` array is
+worker presence only: it updates `last_seen` and extends no task lease. There
+is no fallback that renews by worker name — a claim whose worker went away must
+become recoverable even when another worker (or the same one, after a restart)
+shares that name. `OrchestratorWorker` keeps one entry per held claim, so a
+worker running tasks in parallel renews each by its own duration, and it drops
+an entry only when the server acknowledges a report under that entry's proof and
+the entry still names it — a claim re-taken while the report was in flight keeps
+its own entry.
+
 Upgrade the worker and the server together. A pre-migration worker claims with
 `GET` and now receives `405`, and a pre-migration server answers a `POST`
-claim with `404`; mixed versions are not supported. No deployment is implied
-by this contract — restart both sides of your own setup in one step.
+claim with `404`; a worker that reports without the proof header receives
+`400`, and a server that does not fence reports accepts a stale claim's
+result. Mixed versions are not supported. No deployment is implied by this
+contract — restart both sides of your own setup in one step.
 
 Run `npm run orchestrator -- --help` for lifecycle and cleanup flags.
 `npm run orchestrator -- migrate --log data/agentq.log` performs the same
@@ -1240,8 +1295,18 @@ const { OrchestratorWorker } = require('./src/queue/worker.js');
 const worker = new OrchestratorWorker('http://127.0.0.1:8090', 'worker-1');
 await worker.register();
 const task = await worker.claimNext();
-if (task) await worker.complete(task.id, { status: 'succeeded' });
+if (task) {
+  await worker.complete(task.id, { status: 'succeeded' }, { claimToken: task.claim_token });
+}
 ```
+
+`complete` and `fail` require the proof of the claim that produced the outcome,
+passed explicitly as `{ claimToken }`. There is no fallback to a claim the
+worker happens to track for that task id, and an explicit `null` is refused the
+same way an absent one is: a job object that outlived a re-claim reports under
+its own `claim_token`, or not at all. The reason is the same on the server
+side — reporting under the task's current claim is how an older run's result
+lands on a newer one.
 
 ## Jules executor
 

@@ -970,3 +970,91 @@ test('administrative commands fail loudly for --source orchestrator instead of s
     await closeServer({ server, db });
   }
 });
+
+// --- Claim proof on the remote source ---
+
+test('the remote source carries each claim into the job it reports', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'carried claim' });
+    const source = new OrchestratorSource(`http://127.0.0.1:${port}`, 'carry-worker', { kind: 'prompt' });
+    const job = await source.claimNext();
+    assert.ok(job && job.id === task.id);
+    assert.equal(job.claimed_by, 'carry-worker');
+    assert.ok(job.claim_token, 'the job must carry the proof its claim was issued');
+
+    await source.finish(job, { status: 'succeeded', exit: 0, branch: 'agentq/job-carried' });
+
+    const stored = dbModule.getTask(db, task.id);
+    assert.equal(stored.status, 'succeeded');
+    assert.ok(stored.finished_at);
+    const result = JSON.parse(stored.result);
+    assert.equal(result.branch, 'agentq/job-carried');
+    assert.equal(result.claim_token, undefined, 'the result never stores the proof');
+    assert.ok(!JSON.stringify(dbModule.listTaskEvents(db, task.id)).includes(job.claim_token));
+    assert.equal(source.worker.claims.has(task.id), false, 'an acknowledged report releases the claim');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('the remote source reports an older job under its own proof, not the current claim', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'two claims, one job' });
+    const source = new OrchestratorSource(`http://127.0.0.1:${port}`, 'older-job-worker', { kind: 'prompt' });
+
+    const olderJob = await source.claimNext();
+    assert.ok(olderJob && olderJob.id === task.id);
+    const olderProof = olderJob.claim_token;
+
+    // The obligation is handed back (lease recovery) and this worker claims the
+    // task again: it now tracks a NEWER proof for the same task id.
+    assert.ok(dbModule.recoverTask(db, task.id, {
+      claimedBy: 'older-job-worker', claimToken: olderProof, reason: 'lease expired',
+    }));
+    const currentJob = await source.claimNext();
+    assert.ok(currentJob && currentJob.id === task.id);
+    assert.notEqual(currentJob.claim_token, olderProof);
+    assert.equal(source.worker.claims.get(task.id).claimToken, currentJob.claim_token);
+
+    // The older job finishes late. Its own proof (not the task's current one)
+    // must be reported, so the server rejects it and the live run is untouched.
+    await assert.rejects(
+      source.finish(olderJob, { status: 'succeeded', exit: 0, branch: 'agentq/job-older' }),
+      err => err.status === 400,
+    );
+    const stillRunning = dbModule.getTask(db, task.id);
+    assert.equal(stillRunning.status, 'running');
+    assert.equal(stillRunning.claim_token, currentJob.claim_token);
+    assert.equal(stillRunning.result, null);
+    assert.equal(source.worker.claims.get(task.id).claimToken, currentJob.claim_token,
+      'the rejected report must not release the live claim');
+
+    // The live claim's own report is accepted.
+    await source.finish(currentJob, { status: 'succeeded', exit: 0, branch: 'agentq/job-current' });
+    const finished = dbModule.getTask(db, task.id);
+    assert.equal(finished.status, 'succeeded');
+    assert.equal(JSON.parse(finished.result).branch, 'agentq/job-current');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a refused remote job releases its claim under that claim\'s own proof', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'refused job' });
+    const source = new OrchestratorSource(`http://127.0.0.1:${port}`, 'refusing-worker', { kind: 'prompt' });
+    const job = await source.claimNext();
+    assert.ok(job && job.id === task.id);
+
+    // retryable: false is a deterministic refusal → terminal failure, fenced to
+    // the job's claim.
+    await source.recover(job, new Error('unlaunchable harness'), { retryable: false });
+
+    const stored = dbModule.getTask(db, task.id);
+    assert.equal(stored.status, 'failed');
+    assert.match(JSON.parse(stored.result).error, /unlaunchable harness/);
+    assert.equal(source.worker.claims.has(task.id), false);
+  } finally { await closeServer({ server, db }); }
+});

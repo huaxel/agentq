@@ -19,6 +19,7 @@ const { snapshotForIssue } = require('./helpers/pinned-issue.js');
 const { openDb, initSchema } = require('../src/queue/db.js');
 const { createServer, memoizeWithTtl, DASHBOARD_HTML } = require('../src/interfaces/http/server.js');
 const { closeSseClients } = require('../src/interfaces/http/routes.js');
+const { CLAIM_PROOF_HEADER } = require('../src/queue/worker.js');
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'orchestrator-http-'));
@@ -76,6 +77,34 @@ function fetchJSON(path, opts = {}) {
     ...res,
     data: res.body ? JSON.parse(res.body) : null,
   }));
+}
+
+/** The proof header a result report is made under, from a claimed row. */
+function proofHeaders(claim) {
+  return { [CLAIM_PROOF_HEADER]: claim.claim_token };
+}
+
+/**
+ * Open a live /api/events connection and collect the SSE frames it receives
+ * while the returned object is alive.
+ */
+async function openSse(port) {
+  const frames = [];
+  const response = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/events', method: 'GET' }, (res) => {
+      let buffer = '';
+      res.on('data', (chunk) => {
+        buffer += chunk;
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop();
+        for (const part of parts) if (part.startsWith('event: ')) frames.push(part);
+      });
+      resolve(res);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  return { frames, response };
 }
 
 /**
@@ -566,10 +595,14 @@ test('POST /api/tasks/:id/result completes a task', async () => {
   const { server, db, port } = await makeTestServer();
   try {
     const task = require('../src/queue/db.js').createTask(db, { kind: 'prompt', prompt: 'complete me' });
-    require('../src/queue/db.js').claimNextTask(db, 'worker-1', {});
+    const claim = require('../src/queue/db.js').claimNextTask(db, 'worker-1', {});
+    assert.ok(claim && claim.id === task.id);
 
     const res = await fetchJSON(`/api/tasks/${task.id}/result`, {
-      port, method: 'POST', body: { status: 'succeeded', branch: 'main', worker: 'worker-1' },
+      port,
+      method: 'POST',
+      headers: proofHeaders(claim),
+      body: { status: 'succeeded', branch: 'main', worker: 'worker-1' },
     });
     assert.equal(res.status, 200);
     assert.equal(res.data.ok, true);
@@ -585,10 +618,14 @@ test('POST /api/tasks/:id/result fails a task', async () => {
   const { server, db, port } = await makeTestServer();
   try {
     const task = require('../src/queue/db.js').createTask(db, { kind: 'prompt', prompt: 'fail me' });
-    require('../src/queue/db.js').claimNextTask(db, 'worker-1', {});
+    const claim = require('../src/queue/db.js').claimNextTask(db, 'worker-1', {});
+    assert.ok(claim && claim.id === task.id);
 
     const res = await fetchJSON(`/api/tasks/${task.id}/result`, {
-      port, method: 'POST', body: { status: 'failed', error: 'test error', retryable: false, worker: 'worker-1' },
+      port,
+      method: 'POST',
+      headers: proofHeaders(claim),
+      body: { status: 'failed', error: 'test error', retryable: false, worker: 'worker-1' },
     });
     assert.equal(res.status, 200);
 
@@ -603,10 +640,14 @@ test('POST /api/tasks/:id/result with usage records cost data', async () => {
   const { server, db, port } = await makeTestServer();
   try {
     const task = require('../src/queue/db.js').createTask(db, { kind: 'prompt', prompt: 'usage task' });
-    require('../src/queue/db.js').claimNextTask(db, 'worker-1', {});
+    const claim = require('../src/queue/db.js').claimNextTask(db, 'worker-1', {});
+    assert.ok(claim && claim.id === task.id);
 
     await fetchJSON(`/api/tasks/${task.id}/result`, {
-      port, method: 'POST', body: {
+      port,
+      method: 'POST',
+      headers: proofHeaders(claim),
+      body: {
         status: 'succeeded',
         usage: { provider: 'test', model: 'm', inputTokens: 100, outputTokens: 200, totalCost: 0.05 },
         worker: 'worker-1',
@@ -912,20 +953,27 @@ test('Full lifecycle: create → claim → complete via HTTP', async () => {
     assert.equal(res.status, 200);
     assert.ok(res.data.some(t => t.id === taskId));
 
-    // 3. Claim task
+    // 3. Claim task — the response is the one surface that carries the proof
     res = await fetchJSON(`/api/tasks/next?worker=lifecycle-worker`, { port, method: 'POST' });
     assert.equal(res.status, 200);
     assert.equal(res.data.id, taskId);
     assert.equal(res.data.status, 'running');
+    assert.ok(res.data.claim_token, 'a successful claim issues its proof');
+    assert.equal(res.headers['cache-control'], 'no-store', 'the proof must not be cached');
+    const proof = res.data.claim_token;
 
-    // 4. Get task detail
+    // 4. Get task detail — the proof is not part of any read view
     res = await fetchJSON(`/api/tasks/${taskId}`, { port });
     assert.equal(res.status, 200);
     assert.equal(res.data.status, 'running');
+    assert.equal(res.data.claim_token, undefined);
 
-    // 5. Complete task
+    // 5. Complete task under that same proof
     res = await fetchJSON(`/api/tasks/${taskId}/result`, {
-      port, method: 'POST', body: { status: 'succeeded', branch: 'main', worker: 'lifecycle-worker' },
+      port,
+      method: 'POST',
+      headers: { [CLAIM_PROOF_HEADER]: proof },
+      body: { status: 'succeeded', branch: 'main', worker: 'lifecycle-worker' },
     });
     assert.equal(res.status, 200);
 
@@ -949,9 +997,13 @@ test('GET /api/export/jsonl returns all task events as NDJSON', async () => {
 
     res = await fetchJSON(`/api/tasks/next?worker=export-worker`, { port, method: 'POST' });
     assert.equal(res.status, 200);
+    const exportProof = res.data.claim_token;
 
     res = await fetchJSON(`/api/tasks/${taskId}/result`, {
-      port, method: 'POST', body: { status: 'succeeded', worker: 'export-worker' },
+      port,
+      method: 'POST',
+      headers: { [CLAIM_PROOF_HEADER]: exportProof },
+      body: { status: 'succeeded', worker: 'export-worker' },
     });
     assert.equal(res.status, 200);
 
@@ -1564,16 +1616,24 @@ test('a remote timeout and a remote error are recorded against the claimed path'
     const timedOut = dbModule.createTask(db, { kind: 'prompt', prompt: 'slow', provider: 'mistral' });
     // Claim by id: a failed completion with retries left re-pends its task, so
     // "claim the next one" could otherwise hand back the previous task.
-    assert.ok(dbModule.claimTaskById(db, timedOut.id, 'worker-1', {}));
+    const timedOutClaim = dbModule.claimTaskById(db, timedOut.id, 'worker-1', {});
+    assert.ok(timedOutClaim);
     const timeoutRes = await fetchJSON(`/api/tasks/${timedOut.id}/result`, {
-      port, method: 'POST', body: { status: 'failed', exit: 124, worker: 'worker-1' },
+      port,
+      method: 'POST',
+      headers: proofHeaders(timedOutClaim),
+      body: { status: 'failed', exit: 124, worker: 'worker-1' },
     });
     assert.equal(timeoutRes.status, 200);
 
     const errored = dbModule.createTask(db, { kind: 'prompt', prompt: 'broken', provider: 'codex' });
-    assert.ok(dbModule.claimTaskById(db, errored.id, 'worker-1', {}));
+    const erroredClaim = dbModule.claimTaskById(db, errored.id, 'worker-1', {});
+    assert.ok(erroredClaim);
     const errorRes = await fetchJSON(`/api/tasks/${errored.id}/result`, {
-      port, method: 'POST', body: { status: 'failed', exit: 7, retryable: false, worker: 'worker-1' },
+      port,
+      method: 'POST',
+      headers: proofHeaders(erroredClaim),
+      body: { status: 'failed', exit: 7, retryable: false, worker: 'worker-1' },
     });
     assert.equal(errorRes.status, 200);
 
@@ -1587,16 +1647,24 @@ test('a remote success records ok and a failed verification records verify_faile
   try {
     const dbModule = require('../src/queue/db.js');
     const ok = dbModule.createTask(db, { kind: 'prompt', prompt: 'fine', provider: 'codex' });
-    assert.ok(dbModule.claimTaskById(db, ok.id, 'worker-1', {}));
+    const okClaim = dbModule.claimTaskById(db, ok.id, 'worker-1', {});
+    assert.ok(okClaim);
     const okRes = await fetchJSON(`/api/tasks/${ok.id}/result`, {
-      port, method: 'POST', body: { status: 'succeeded', exit: 0, verified: 1, worker: 'worker-1' },
+      port,
+      method: 'POST',
+      headers: proofHeaders(okClaim),
+      body: { status: 'succeeded', exit: 0, verified: 1, worker: 'worker-1' },
     });
     assert.equal(okRes.status, 200);
 
     const unverified = dbModule.createTask(db, { kind: 'prompt', prompt: 'untested', provider: 'mistral' });
-    assert.ok(dbModule.claimTaskById(db, unverified.id, 'worker-1', {}));
+    const verifyClaim = dbModule.claimTaskById(db, unverified.id, 'worker-1', {});
+    assert.ok(verifyClaim);
     const verifyRes = await fetchJSON(`/api/tasks/${unverified.id}/result`, {
-      port, method: 'POST', body: { status: 'unverified', exit: 0, verified: 0, worker: 'worker-1' },
+      port,
+      method: 'POST',
+      headers: proofHeaders(verifyClaim),
+      body: { status: 'unverified', exit: 0, verified: 0, worker: 'worker-1' },
     });
     assert.equal(verifyRes.status, 200);
 
@@ -1610,9 +1678,13 @@ test('a task with no attributed path records nothing', async () => {
   try {
     const dbModule = require('../src/queue/db.js');
     const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'unattributed' });
-    assert.ok(dbModule.claimTaskById(db, task.id, 'worker-1', {}));
+    const claim = dbModule.claimTaskById(db, task.id, 'worker-1', {});
+    assert.ok(claim);
     const res = await fetchJSON(`/api/tasks/${task.id}/result`, {
-      port, method: 'POST', body: { status: 'succeeded', exit: 0, worker: 'worker-1' },
+      port,
+      method: 'POST',
+      headers: proofHeaders(claim),
+      body: { status: 'succeeded', exit: 0, worker: 'worker-1' },
     });
     assert.equal(res.status, 200);
     assert.deepEqual(dbModule.getPathOutcomes(db), []);
@@ -1626,9 +1698,261 @@ test('a rejected completion records no outcome', async () => {
     const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'never claimed', provider: 'codex' });
     // Not claimed by this worker: completeTask rejects the report.
     const res = await fetchJSON(`/api/tasks/${task.id}/result`, {
-      port, method: 'POST', body: { status: 'succeeded', exit: 0, worker: 'someone-else' },
+      port,
+      method: 'POST',
+      headers: { [CLAIM_PROOF_HEADER]: 'proof-this-worker-never-got' },
+      body: { status: 'succeeded', exit: 0, worker: 'someone-else' },
     });
     assert.equal(res.status, 400);
     assert.deepEqual(dbModule.getPathOutcomes(db), []);
+  } finally { await closeServer({ server, db }); }
+});
+
+// --- Claim proof: issued once, never readable, enforced on every write ---
+
+test('the claim proof is issued once and is absent from reads, events and exports', async () => {
+  const { server, db, port } = await makeTestServer();
+  const sse = await openSse(port);
+  try {
+    const created = await fetchJSON('/api/tasks', {
+      port, method: 'POST', body: { kind: 'prompt', prompt: 'proof surface' },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.claim_token, undefined, 'creation is not a claim');
+    const taskId = created.data.id;
+
+    const claimed = await fetchJSON(`/api/tasks/next?worker=proof-surface-worker`, { port, method: 'POST' });
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.data.id, taskId);
+    const proof = claimed.data.claim_token;
+    assert.ok(typeof proof === 'string' && proof.length > 0, 'the claim response carries the proof');
+    assert.equal(claimed.headers['cache-control'], 'no-store');
+
+    // Read surfaces: task detail, list, pending approvals, both export formats,
+    // and the event export.
+    const surfaces = {
+      detail: await fetchJSON(`/api/tasks/${taskId}`, { port }),
+      list: await fetchJSON('/api/tasks', { port }),
+      approvals: await fetchJSON('/api/tasks/pending-approvals', { port }),
+      tasksJsonl: await fetch('/api/tasks/export', { port }),
+      tasksCsv: await fetch('/api/tasks/export?format=csv', { port }),
+      events: await fetch('/api/export/jsonl', { port }),
+    };
+    for (const [name, surface] of Object.entries(surfaces)) {
+      assert.equal(surface.status, 200, `${name} should succeed`);
+      assert.ok(!surface.body.includes(proof), `${name} must not expose the claim proof`);
+    }
+    assert.equal(surfaces.detail.data.claim_token, undefined);
+    assert.ok(surfaces.list.data.every(t => t.claim_token === undefined), 'no row carries the proof');
+    assert.ok(!surfaces.tasksCsv.body.split('\n')[0].split(',').includes('claim_token'), 'no claim_token column');
+
+    const completed = await fetchJSON(`/api/tasks/${taskId}/result`, {
+      port,
+      method: 'POST',
+      headers: { [CLAIM_PROOF_HEADER]: proof },
+      body: { status: 'succeeded', worker: 'proof-surface-worker' },
+    });
+    assert.equal(completed.status, 200);
+
+    await delay(50);
+    const frames = sse.frames.join('\n');
+    assert.match(frames, /event: task-created/, 'the stream should carry the lifecycle events');
+    assert.match(frames, /event: task-claimed/);
+    assert.match(frames, /event: task-completed/);
+    assert.ok(!frames.includes(proof), 'no SSE event may carry the claim proof');
+  } finally {
+    sse.response.destroy();
+    closeSseClients();
+    await closeServer({ server, db });
+  }
+});
+
+test('a result report without the claim proof is refused and changes nothing', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'needs proof' });
+    const claim = dbModule.claimNextTask(db, 'proof-required-worker', {});
+    assert.ok(claim && claim.id === task.id);
+
+    const body = { status: 'succeeded', worker: 'proof-required-worker' };
+    let res = await fetchJSON(`/api/tasks/${task.id}/result`, { port, method: 'POST', body });
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /claim proof is required/);
+
+    // A proof is not a substitute for the worker identity either.
+    res = await fetchJSON(`/api/tasks/${task.id}/result`, {
+      port, method: 'POST', headers: proofHeaders(claim), body: { status: 'succeeded' },
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /worker identity is required/);
+
+    const row = dbModule.getTask(db, task.id);
+    assert.equal(row.status, 'running');
+    assert.equal(row.claim_token, claim.claim_token);
+    assert.equal(row.result, null);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a noncurrent claim proof cannot touch the claim that replaced it', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'reclaimed' });
+    const first = dbModule.claimNextTask(db, 'flaky-worker', {});
+    assert.ok(first && first.id === task.id);
+    // The first claim's lease expires and recovery re-pends the task, which the
+    // same worker claims again: same task, same worker name, new claim.
+    assert.ok(dbModule.recoverTask(db, task.id, {
+      claimedBy: 'flaky-worker', claimToken: first.claim_token, reason: 'lease expired',
+    }));
+    const second = dbModule.claimTaskById(db, task.id, 'flaky-worker', {});
+    assert.ok(second && second.id === task.id);
+    assert.notEqual(second.claim_token, first.claim_token);
+    const before = dbModule.getTask(db, task.id);
+
+    // The older run reports late, under the proof it was given.
+    const stale = await fetchJSON(`/api/tasks/${task.id}/result`, {
+      port,
+      method: 'POST',
+      headers: proofHeaders(first),
+      body: { status: 'succeeded', branch: 'stale-run', worker: 'flaky-worker' },
+    });
+    assert.equal(stale.status, 400);
+
+    const untouched = dbModule.getTask(db, task.id);
+    assert.equal(untouched.status, 'running', 'the replacement claim keeps running');
+    assert.equal(untouched.claim_token, second.claim_token);
+    assert.equal(untouched.result, null, 'no result is written for the older run');
+    assert.equal(untouched.lease_expires_at, before.lease_expires_at);
+    assert.equal(untouched.finished_at, null);
+
+    // The current claim's proof still cannot be used by another worker.
+    const foreign = await fetchJSON(`/api/tasks/${task.id}/result`, {
+      port,
+      method: 'POST',
+      headers: proofHeaders(second),
+      body: { status: 'succeeded', worker: 'other-worker' },
+    });
+    assert.equal(foreign.status, 400);
+    assert.equal(dbModule.getTask(db, task.id).status, 'running');
+
+    // Current ownership still succeeds.
+    const current = await fetchJSON(`/api/tasks/${task.id}/result`, {
+      port,
+      method: 'POST',
+      headers: proofHeaders(second),
+      body: { status: 'succeeded', branch: 'fresh-run', worker: 'flaky-worker' },
+    });
+    assert.equal(current.status, 200);
+    const finished = dbModule.getTask(db, task.id);
+    assert.equal(finished.status, 'succeeded');
+    assert.equal(JSON.parse(finished.result).branch, 'fresh-run');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a rejected report still audits, and the proof is never persisted or echoed', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    const task = dbModule.createTask(db, { kind: 'prompt', prompt: 'audited rejection' });
+    const claim = dbModule.claimNextTask(db, 'audit-worker', {});
+    assert.ok(claim && claim.id === task.id);
+
+    const rejected = await fetchJSON(`/api/tasks/${task.id}/result`, {
+      port,
+      method: 'POST',
+      headers: proofHeaders(claim),
+      body: { status: 'succeeded', worker: 'someone-else' },
+    });
+    assert.equal(rejected.status, 400);
+    assert.ok(!JSON.stringify(rejected.headers).includes(claim.claim_token));
+
+    const audit = dbModule.listTaskEvents(db, task.id);
+    const orphaned = audit.find(ev => ev.event === 'orphaned_completion');
+    assert.ok(orphaned, 'a rejected report must leave an audit event');
+    assert.equal(JSON.parse(orphaned.payload).reportedBy, 'someone-else');
+    assert.ok(!JSON.stringify(audit).includes(claim.claim_token), 'the audit trail carries no proof');
+
+    // A caller that also pastes the proof into the result body does not get it
+    // persisted: the body is the task's stored result.
+    const accepted = await fetchJSON(`/api/tasks/${task.id}/result`, {
+      port,
+      method: 'POST',
+      headers: proofHeaders(claim),
+      body: {
+        status: 'succeeded',
+        branch: 'main',
+        worker: 'audit-worker',
+        claim_token: claim.claim_token,
+        claimToken: claim.claim_token,
+      },
+    });
+    assert.equal(accepted.status, 200);
+    const stored = JSON.parse(dbModule.getTask(db, task.id).result);
+    assert.equal(stored.branch, 'main');
+    assert.equal(stored.claim_token, undefined, 'the stored result must not carry the proof');
+    assert.equal(stored.claimToken, undefined);
+    assert.ok(!JSON.stringify(dbModule.listTaskEvents(db, task.id)).includes(claim.claim_token));
+  } finally { await closeServer({ server, db }); }
+});
+
+test('a heartbeat renews the claims it names and never renews by worker name', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    dbModule.registerWorker(db, { id: 'hb-proof-worker', name: 'hb-proof-worker' });
+
+    const mine = dbModule.createTask(db, { kind: 'prompt', prompt: 'my claim' });
+    const myClaim = dbModule.claimTaskById(db, mine.id, 'hb-proof-worker', {});
+    assert.ok(myClaim);
+    // A second claim under the SAME worker name, e.g. a claim left behind by a
+    // restart: the worker name alone must never keep it alive.
+    const left = dbModule.createTask(db, { kind: 'prompt', prompt: 'left behind' });
+    assert.ok(dbModule.claimTaskById(db, left.id, 'hb-proof-worker', {}));
+    const staleLease = '2020-01-01T00:00:00.000Z';
+    db.prepare('UPDATE tasks SET lease_expires_at = ?, last_heartbeat_at = NULL WHERE id IN (?, ?)')
+      .run(staleLease, mine.id, left.id);
+
+    let res = await fetchJSON('/api/workers/hb-proof-worker/heartbeat', {
+      port,
+      method: 'POST',
+      body: { claims: [{ task_id: mine.id, claim_token: myClaim.claim_token, lease_minutes: 90 }] },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.data.ok, true);
+
+    const renewed = dbModule.getTask(db, mine.id);
+    const minutes = (Date.parse(renewed.lease_expires_at) - Date.now()) / 60_000;
+    assert.ok(minutes > 85 && minutes <= 90, `renewed for ${Math.round(minutes)}min, expected ~90`);
+    assert.ok(renewed.last_heartbeat_at);
+    const untouched = dbModule.getTask(db, left.id);
+    assert.equal(untouched.lease_expires_at, staleLease, 'an unnamed claim keeps its stale lease');
+    assert.equal(untouched.last_heartbeat_at, null);
+
+    // No claims at all: presence only.
+    const workerBefore = dbModule.listWorkers(db).find(w => w.id === 'hb-proof-worker');
+    await delay(10);
+    res = await fetchJSON('/api/workers/hb-proof-worker/heartbeat', { port, method: 'POST', body: {} });
+    assert.equal(res.status, 200);
+    const workerAfter = dbModule.listWorkers(db).find(w => w.id === 'hb-proof-worker');
+    assert.ok(workerAfter.last_seen >= workerBefore.last_seen);
+    assert.equal(dbModule.getTask(db, left.id).lease_expires_at, staleLease);
+
+    // A proof that does not match the claim renews nothing.
+    res = await fetchJSON('/api/workers/hb-proof-worker/heartbeat', {
+      port,
+      method: 'POST',
+      body: { claims: [{ task_id: left.id, claim_token: 'not-the-proof', lease_minutes: 90 }] },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(dbModule.getTask(db, left.id).lease_expires_at, staleLease);
+
+    // A claim entry without its proof is a protocol error, not a presence beat.
+    res = await fetchJSON('/api/workers/hb-proof-worker/heartbeat', {
+      port, method: 'POST', body: { claims: [{ task_id: left.id, lease_minutes: 90 }] },
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.data.error, /task_id and claim_token/);
   } finally { await closeServer({ server, db }); }
 });

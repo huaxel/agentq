@@ -42,26 +42,46 @@ function heartbeatWorker(db, workerId) {
 }
 
 /**
- * Renew the lease on whatever task(s) this worker currently holds 'running'.
- * A worker processes one task at a time (claim -> run -> complete), so a live
- * heartbeat proves that task is still alive; without this, recoverExpiredTasks
- * would re-pend (and duplicate) any task that legitimately outlives the fixed
- * claim-time lease window, even while its worker keeps heartbeating.
+ * Renew one claim's lease — the exact task this worker holds under this proof.
+ *
+ * Liveness is claim-scoped, not worker-scoped: a heartbeat names the claim it
+ * reports, and only that claim's row matches. Otherwise a live worker could
+ * keep a dead claim (its own earlier attempt, or a same-named worker's) in the
+ * recovery window, and recoverExpiredTasks would never re-pend it. Without a
+ * renewal a task that legitimately outlives its claim-time lease would be
+ * re-pended (and duplicated) even while its worker keeps heartbeating.
+ *
+ * The task row and the rate-limit leases the claim took are renewed in one
+ * transaction, so a non-matching proof changes neither.
+ *
+ * @returns {boolean} true when the task row matched this claim and was renewed
  */
-function renewTaskLease(db, workerId, leaseMinutes = 60) {
+function renewTaskClaimLease(db, taskId, workerId, claimToken, leaseMinutes = 60) {
+  // A missing part of the fence is not a weaker fence: it renews nothing.
+  if (!taskId || !workerId || !claimToken) return false;
   const ts = nowIso();
   const leaseExpires = new Date(Date.now() + leaseMinutes * 60 * 1000).toISOString();
-  // Renew the task-level lease
-  db.prepare(`
-    UPDATE tasks SET last_heartbeat_at = ?, lease_expires_at = ?
-    WHERE claimed_by = ? AND status = 'running'
-  `).run(ts, leaseExpires, workerId);
-  // Also renew rate-limit leases for this worker's running tasks so a
-  // long-running job does not lose its rate capacity mid-execution.
-  db.prepare(`
-    UPDATE rate_leases SET expires_at = ?
-    WHERE task_id IN (SELECT id FROM tasks WHERE claimed_by = ? AND status = 'running')
-  `).run(leaseExpires, workerId);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const renewed = db.prepare(`
+      UPDATE tasks SET last_heartbeat_at = ?, lease_expires_at = ?
+      WHERE id = ? AND claimed_by = ? AND claim_token = ? AND status = 'running'
+    `).run(ts, leaseExpires, taskId, workerId, claimToken);
+    if (Number(renewed.changes) === 0) {
+      db.exec('ROLLBACK');
+      return false;
+    }
+    // The claim still holds; keep the rate capacity it took for the same
+    // window. Scoped by task id inside the transaction, so a rejected proof
+    // never extends capacity either.
+    db.prepare('UPDATE rate_leases SET expires_at = ? WHERE task_id = ?')
+      .run(leaseExpires, taskId);
+    db.exec('COMMIT');
+    return true;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore rollback errors */ }
+    throw err;
+  }
 }
 
 // --- Rate limit queries ---
@@ -258,7 +278,7 @@ module.exports = {
   registerWorker,
   listWorkers,
   heartbeatWorker,
-  renewTaskLease,
+  renewTaskClaimLease,
   setRateLimit,
   getRateLimits,
   leaseResource,

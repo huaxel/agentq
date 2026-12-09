@@ -1700,13 +1700,26 @@ function bulkDeleteTasks(db, taskIds) {
 
 // --- Export ---
 
+/**
+ * One task row as an export writes it.
+ *
+ * The claim proof is issued once, in the successful claim response, and an
+ * export is a file a caller keeps — so it is dropped here rather than left to
+ * every caller of an export to remember.
+ */
+function exportableTask(task) {
+  const row = { ...task };
+  delete row.claim_token;
+  return row;
+}
+
 function exportTasksAsJsonl(db, { status, limit = 1000 } = {}) {
   const conditions = [];
   const params = [];
   if (status) { conditions.push('status = ?'); params.push(status); }
   const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
   const tasks = db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, limit);
-  return tasks.map(t => JSON.stringify(t)).join('\n');
+  return tasks.map(t => JSON.stringify(exportableTask(t))).join('\n');
 }
 
 function exportTasksAsCsv(db, { status, limit = 1000 } = {}) {
@@ -1714,7 +1727,8 @@ function exportTasksAsCsv(db, { status, limit = 1000 } = {}) {
   const params = [];
   if (status) { conditions.push('status = ?'); params.push(status); }
   const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
-  const tasks = db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, limit);
+  const tasks = db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at DESC LIMIT ?`)
+    .all(...params, limit).map(exportableTask);
   if (!tasks.length) return '';
   const headers = Object.keys(tasks[0]);
   const rows = tasks.map(t => headers.map(h => {

@@ -1238,6 +1238,11 @@ function normalizeTask(task) {
     base_branch: task.base_branch || 'main',
     executor: task.executor || null,
     trusted: task.trust_level === 'trusted_agent' ? 1 : 0,
+    // The proof issued with THIS claim. It travels with the job so a report is
+    // always made under the claim that ran — never under whatever claim the
+    // task id holds when the report is finally sent.
+    claim_token: task.claim_token ?? null,
+    claimed_by: task.claimed_by ?? null,
   };
 }
 
@@ -1355,13 +1360,21 @@ class OrchestratorSource {
       stop: result.stop,
       unexpected_commits: result.unexpectedCommits ?? null,
       result_file: result.resultFile ?? null,
+    }, {
+      // The job's own proof, passed explicitly: this worker may hold a newer
+      // claim on the same task by now, and completing with that one would
+      // report this job's outcome against a run that did not produce it.
+      claimToken: job.claim_token || null,
     });
     // The server owns the stored status; there is no local completion receipt.
     return { completionId: null, status: result.status };
   }
 
   async recover(job, err, { retryable = true } = {}) {
-    await this.worker.fail(job.id, err || 'worker error during execution', { retryable });
+    await this.worker.fail(job.id, err || 'worker error during execution', {
+      retryable,
+      claimToken: job.claim_token || null,
+    });
   }
 
   async requeue(job, { auto, retryCount }) {
