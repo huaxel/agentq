@@ -675,7 +675,25 @@ async function runOnce(job, options, source, preclaimed = null, attemptState = n
       ...(Object.hasOwn(preclaimed, 'provider') ? { provider: preclaimed.provider } : {}),
     };
   }
-  const model = preclaimed?.model ?? resolveAutoModel(job.model, options);
+  // The model is resolved at the top of runOnce, after the claim: a remote
+  // source hands back 'auto' and the routing core can refuse it (nothing
+  // eligible, stale capacity). No executor exists at that point, so the throw
+  // would strand the claim until its lease expires — release it under this
+  // job's own proof first. `retryable: true`: no run happened and the attempt
+  // budget bounds a resolution that keeps failing. The original error is what
+  // the caller sees; a failing release is logged, never allowed to mask it.
+  let model;
+  try {
+    model = preclaimed?.model ?? resolveAutoModel(job.model, options);
+  } catch (error) {
+    try {
+      await sink.recover(job, error, { retryable: true });
+    } catch (recoverErr) {
+      console.error(`job #${job.id}: failed to release the claim for the error below (${recoverErr.message})`);
+    }
+    console.error(`job ${job.id}: ${error?.message ?? error}`);
+    throw error;
+  }
 
   // The executor follows the resolved model's harness. A refusal here
   // (unlaunchable harness, pi-only mode) is deterministic policy, not a

@@ -327,17 +327,51 @@ async function runNextOnce(source, options) {
   return executeJob(job, options, source);
 }
 
+/**
+ * Release a claim this process holds when a pre-launch step fails.
+ *
+ * The claim is already committed, but nothing has launched an executor, so no
+ * other code path will ever report an outcome: without this release the task
+ * sits 'running' until its lease expires (hours). The sink fences the write on
+ * THIS job's claimed_by/claim_token, so a task another worker has since
+ * re-claimed is left alone. `retryable: true` re-pends it because the failure
+ * says nothing about the task: no run happened, and the attempt budget bounds
+ * a failure that repeats.
+ *
+ * A failing release is logged, never allowed to replace the original error.
+ */
+async function releasePreLaunchClaim(source, job, error) {
+  try {
+    await source.sink.recover(job, error, { retryable: true });
+  } catch (recoverErr) {
+    console.error(`job #${job.id}: failed to release the claim for the error below (${recoverErr.message})`);
+  }
+}
+
 async function claimForParallel(source, options) {
   // Same stale-quota rule as the sequential claim path: only a routing
   // decision needs fresh capacity.
   await refreshQuotaForClaim(source, options);
   const job = await source.claimNext(options);
+  // A throw here is an AMBIGUOUS acknowledgement: there is no known job, so
+  // there is no claim proof to release. Report it and leave the queue alone.
   if (!job) return { status: 'idle' };
-  // The SQLite claim already resolved and persisted the routed model; the
-  // orchestrator source may still hand back 'auto', so resolve it here too.
-  const model = resolveAutoModel(job.model, options);
-  await source.sink.claim(job, { model });
-  return { job, model };
+  // Both steps below run after the claim is committed, so either failing
+  // strands the task unless the claim is released here.
+  try {
+    // The SQLite claim already resolved and persisted the routed model; the
+    // orchestrator source may still hand back 'auto', so resolve it here too.
+    const model = resolveAutoModel(job.model, options);
+    await source.sink.claim(job, { model });
+    return { job, model };
+  } catch (error) {
+    await releasePreLaunchClaim(source, job, error);
+    // Log the reason as the runner's resolveExecutor handler does: the caller
+    // turns this into a one-line exit status, so the cause belongs in the run
+    // log too. The original error is what escapes.
+    console.error(`job ${job.id}: ${error?.message ?? error}`);
+    throw error;
+  }
 }
 
 async function runNextParallel(source, options) {

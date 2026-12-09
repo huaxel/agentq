@@ -16,6 +16,7 @@ const { spawn } = require('node:child_process');
 const { openDb, initSchema } = require('../src/queue/db.js');
 const { createServer } = require('../src/interfaces/http/server.js');
 const { OrchestratorSource } = require('../src/queue/sources.js');
+const { executeJob } = require('../src/runners/execute.js');
 const { resolveAutoModel: resolveAutoModelFor } = require('../src/core/auto-model.js');
 
 const { pinnedTask, githubEnv } = require('./helpers/pinned-issue.js');
@@ -1057,4 +1058,47 @@ test('a refused remote job releases its claim under that claim\'s own proof', as
     assert.match(JSON.parse(stored.result).error, /unlaunchable harness/);
     assert.equal(source.worker.claims.has(task.id), false);
   } finally { await closeServer({ server, db }); }
+});
+
+test('a model resolution failure before launch releases the remote claim instead of stranding it', async () => {
+  const { server, db, port, root } = await makeTestServer();
+  try {
+    const dbModule = require('../src/queue/db.js');
+    const task = dbModule.createTask(db, {
+      kind: 'prompt', prompt: 'auto that cannot resolve', trust_level: 'trusted_agent',
+    });
+    const source = new OrchestratorSource(`http://127.0.0.1:${port}`, 'auto-failure-worker', { kind: 'prompt' });
+
+    // The claim is real and server-side: the task is 'running' before the
+    // worker resolves the model the claim handed back.
+    const job = await source.claimNext();
+    assert.ok(job && job.id === task.id);
+    assert.equal(dbModule.getTask(db, task.id).status, 'running');
+
+    // Nothing is eligible in this routing fixture, so the resolution throws
+    // before any executor starts and no run will ever report an outcome.
+    const routing = path.join(root, 'empty-routing');
+    fs.mkdirSync(routing, { recursive: true });
+    const options = {
+      runnablesPath: path.join(routing, 'runnables.json'),
+      quotaPath: path.join(routing, 'quota.json'),
+      roiOutputPath: path.join(routing, 'roi-output.json'),
+      roiConfigPath: path.join(routing, 'roi-config.json'),
+    };
+    fs.writeFileSync(options.runnablesPath, JSON.stringify({ schemaVersion: 1, runnables: [] }));
+
+    await assert.rejects(
+      executeJob({ ...job, model: 'auto' }, options, source),
+      /No model available for auto routing/,
+    );
+
+    const stored = dbModule.getTask(db, task.id);
+    assert.equal(stored.status, 'pending', 'the task must not stay stranded as running');
+    assert.equal(stored.claimed_by, null);
+    assert.equal(stored.claim_token, null);
+    assert.match(JSON.parse(stored.result).error, /No model available for auto routing/);
+    assert.equal(source.worker.claims.has(task.id), false, 'a released claim is no longer tracked');
+  } finally {
+    await closeServer({ server, db });
+  }
 });
