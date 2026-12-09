@@ -44,6 +44,11 @@ it with the example. Every runtime path can still be overridden explicitly
 (`AGENTQ_DB`, `AGENTQ_QUOTA`, `AGENTQ_ROI_CONFIG`, `AGENTQ_ROI_OUTPUT`, …), and
 those overrides win over the home.
 
+[`.env.example`](.env.example) names the home and path variables with commented
+sample paths, and points at the rest. No Node entry point reads a `.env` file —
+export the name in your shell, or pass the equivalent flag. Docker Compose is
+the one consumer that interpolates a `.env` file, for `docker-compose.yml`.
+
 ## Start here
 
 **Requirements:** Node.js 22.19+, npm, and git. The recommended collector uses
@@ -179,6 +184,9 @@ install from any `pi` on `PATH`.
 - [Knowledge factory: store, CLI, and gate](docs/knowledge-factory.md)
 - [Knowledge factory design rationale](docs/knowledge-factories-design.md)
 - [Model tier policy](.agents/skills/agentq/references/MODEL-TIERS.md)
+
+[AGENTS.md](AGENTS.md) is the contributor entry point: the contracts the checks
+enforce, the Node requirement, and the verification commands.
 
 ## Architecture
 
