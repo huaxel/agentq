@@ -79,6 +79,79 @@ function fetchJSON(path, opts = {}) {
   }));
 }
 
+// Minimal SSE reader: resolves once the server has confirmed the subscription
+// (the opening `retry:` frame), then keeps the frames it broadcasts so a test
+// can assert which mutations produced an event. Awaiting the confirmation is
+// what keeps a mutation from racing the subscription.
+function connectSse(port, { timeoutMs = 5000 } = {}) {
+  const events = [];
+  let request = null;
+  let timer = null;
+  let subscribed = false;
+  let failure = null;
+
+  const stop = () => {
+    clearTimeout(timer);
+    if (request) request.destroy();
+  };
+
+  const handle = {
+    events,
+    ofType: (name) => events.filter((event) => event.name === name),
+    async waitFor(name, count, timeout = timeoutMs) {
+      const deadline = Date.now() + timeout;
+      while (events.filter((event) => event.name === name).length < count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} '${name}' event(s)`);
+        await delay(10);
+      }
+    },
+    close: stop,
+  };
+
+  return new Promise((resolve, reject) => {
+    // Only the unconfirmed handshake can fail the test: a stream that drops
+    // after subscribing must not surface as an unhandled rejection.
+    const fail = (error) => {
+      if (subscribed || failure) return;
+      failure = error;
+      stop();
+      reject(error);
+    };
+
+    timer = setTimeout(() => fail(new Error('timed out subscribing to /api/events')), timeoutMs);
+
+    request = http.get({ host: '127.0.0.1', port, path: '/api/events' }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        fail(new Error(`/api/events returned ${res.statusCode}`));
+        return;
+      }
+      let buffer = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buffer += chunk;
+        let end;
+        while ((end = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          if (frame.startsWith('retry:')) {
+            subscribed = true;
+            clearTimeout(timer);
+            resolve(handle);
+            continue;
+          }
+          const name = frame.match(/^event: (.+)$/m);
+          if (!name) continue;
+          const data = frame.match(/^data: (.+)$/m);
+          events.push({ name: name[1], data: data ? JSON.parse(data[1]) : null });
+        }
+      });
+      res.on('error', () => {});
+    });
+    request.on('error', fail);
+  });
+}
+
 /** The proof header a result report is made under, from a claimed row. */
 function proofHeaders(claim) {
   return { [CLAIM_PROOF_HEADER]: claim.claim_token };
@@ -1499,9 +1572,106 @@ test('PATCH /api/tasks/:id rejects updating running tasks', async () => {
     const t = dbMod.createTask(db, { kind: 'prompt', prompt: 'running priority' });
     dbMod.claimNextTask(db, 'worker-1');
     const res = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: 5 } });
-    assert.equal(res.status, 400);
+    assert.equal(res.status, 409);
     assert.match(res.body, /running/);
   } finally { await closeServer({ server, db }); }
+});
+
+test('PATCH /api/tasks/:id applies priority and prompt together', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const t = dbMod.createTask(db, { kind: 'prompt', prompt: 'original prompt', priority: 1 });
+    const res = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: 10, prompt: 'both fields' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.data.priority, 10);
+    assert.equal(res.data.prompt, 'both fields');
+    const stored = dbMod.getTask(db, t.id);
+    assert.equal(stored.priority, 10);
+    assert.equal(stored.prompt, 'both fields');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('PATCH /api/tasks/:id rejects a non-numeric priority without writing either field', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const t = dbMod.createTask(db, { kind: 'prompt', prompt: 'original prompt', priority: 1 });
+    for (const priority of ['10', true, [10]]) {
+      const res = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority, prompt: 'changed' } });
+      assert.equal(res.status, 400);
+      assert.match(res.data.error, /finite number/);
+      const stored = dbMod.getTask(db, t.id);
+      assert.equal(stored.priority, 1, 'the valid prompt must not be written either');
+      assert.equal(stored.prompt, 'original prompt');
+    }
+
+    // An absent or null priority still means "not supplied", as before.
+    const promptOnly = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: null, prompt: 'prompt only' } });
+    assert.equal(promptOnly.status, 200);
+    assert.equal(promptOnly.data.priority, 1);
+    assert.equal(promptOnly.data.prompt, 'prompt only');
+  } finally { await closeServer({ server, db }); }
+});
+
+test('PATCH /api/tasks/:id refuses a pinned prompt but still accepts priority', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const dbMod = require('../src/queue/db.js');
+    const t = dbMod.createTask(db, {
+      kind: 'github_issue', repo: 'test/repo', issue_num: 3, priority: 2,
+      prompt: JSON.stringify(snapshotForIssue(3)),
+    });
+    const refused = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: 9, prompt: 'edited input' } });
+    assert.equal(refused.status, 409);
+    assert.match(refused.data.error, /immutable/i);
+    const stored = dbMod.getTask(db, t.id);
+    assert.equal(stored.priority, 2, 'the refused patch must not carry the priority through');
+    assert.equal(stored.prompt, t.prompt);
+
+    const priorityOnly = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: 9 } });
+    assert.equal(priorityOnly.status, 200);
+    assert.equal(priorityOnly.data.priority, 9);
+    assert.equal(priorityOnly.data.prompt, t.prompt);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('PATCH /api/tasks/:id reports a missing task as 404', async () => {
+  const { server, db, port } = await makeTestServer();
+  try {
+    const res = await fetchJSON('/api/tasks/00000000-0000-4000-8000-000000000000', {
+      port, method: 'PATCH', body: { priority: 5 },
+    });
+    assert.equal(res.status, 404);
+    assert.match(res.data.error, /not found/);
+  } finally { await closeServer({ server, db }); }
+});
+
+test('PATCH emits task-updated only for an applied update', async () => {
+  const { server, db, port } = await makeTestServer();
+  let sse;
+  try {
+    sse = await connectSse(port); // subscribed before the first mutation
+    const dbMod = require('../src/queue/db.js');
+    const t = dbMod.createTask(db, { kind: 'prompt', prompt: 'original prompt', priority: 1 });
+
+    const first = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: 5 } });
+    assert.equal(first.status, 200);
+    await sse.waitFor('task-updated', 1);
+
+    const refused = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: 'high' } });
+    assert.equal(refused.status, 400);
+
+    const second = await fetchJSON(`/api/tasks/${t.id}`, { port, method: 'PATCH', body: { priority: 6 } });
+    assert.equal(second.status, 200);
+    await sse.waitFor('task-updated', 2);
+
+    // A refused patch broadcasts nothing: only the two applied writes are here.
+    assert.deepEqual(sse.ofType('task-updated').map((event) => event.data.priority), [5, 6]);
+  } finally {
+    if (sse) sse.close();
+    await closeServer({ server, db });
+  }
 });
 
 // --- Jules sessions ---

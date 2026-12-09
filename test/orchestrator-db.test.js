@@ -17,9 +17,12 @@ const { openDb, initSchema, createTask: createRawTask, claimNextTask, completeTa
   claimTaskById, requeueTask, retryTask, recoverTask, resolveTaskId,
   approveTask, rejectTask, listPendingApprovals,
   blockingDependencies, listDispatchClaims,
-  getProviderUtilization, } = require('../src/queue/db.js');
+  getProviderUtilization,
+  updatePendingTask, updateTaskPriority, updateTaskPrompt,
+} = require('../src/queue/db.js');
 const { pinnedTask } = require('./helpers/pinned-issue.js');
 const createTask = (db, task) => createRawTask(db, pinnedTask(task));
+const { createInlineTaskInput } = require('../src/core/task-input.js');
 const { resolveAutoModel: resolveAutoModelFor } = require('../src/core/auto-model.js');
 const { CHEAP_MODEL, writeRoutingFixture } = require('./helpers/routing-fixture.js');
 
@@ -1214,5 +1217,126 @@ test('retryTask keeps the rate-limit lease its re-claim acquired', () => {
     });
     assert.ok(retried);
     assert.equal(leaseCount(), 1, 'the retry must hold the lease its re-claim acquired');
+  } finally { closeDb({ db }); }
+});
+
+// --- Pending task field patches ---
+
+// A pending patch is one conditional write: every supplied field lands or
+// none does, and the pending/pinned-input rules live in the UPDATE itself.
+function assertRefused(fn, pattern, statusCode) {
+  assert.throws(fn, (err) => {
+    assert.match(err.message, pattern);
+    assert.equal(err.statusCode, statusCode);
+    return true;
+  });
+}
+
+test('updatePendingTask applies priority and prompt in one update', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'original prompt', priority: 1 });
+
+    const updated = updatePendingTask(db, task.id, { priority: 9, prompt: 'rewritten prompt' });
+
+    assert.equal(updated.id, task.id);
+    assert.equal(updated.priority, 9);
+    assert.equal(updated.prompt, 'rewritten prompt');
+    const stored = getTask(db, task.id);
+    assert.equal(stored.priority, 9);
+    assert.equal(stored.prompt, 'rewritten prompt');
+  } finally { closeDb({ db }); }
+});
+
+test('updatePendingTask writes nothing when either field is invalid', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'original prompt', priority: 1 });
+    const unchanged = () => {
+      const stored = getTask(db, task.id);
+      assert.equal(stored.priority, 1, 'priority must not move');
+      assert.equal(stored.prompt, 'original prompt', 'prompt must not move');
+    };
+
+    // The prompt is valid; the priority is not a finite number, so neither lands.
+    assertRefused(() => updatePendingTask(db, task.id, { prompt: 'changed', priority: '9' }), /finite number/, 400);
+    unchanged();
+    assertRefused(() => updatePendingTask(db, task.id, { prompt: 'changed', priority: Number.NaN }), /finite number/, 400);
+    unchanged();
+    assertRefused(() => updatePendingTask(db, task.id, { prompt: 'changed', priority: Number.POSITIVE_INFINITY }), /finite number/, 400);
+    unchanged();
+    assertRefused(() => updatePendingTask(db, task.id, { prompt: 'changed', priority: true }), /finite number/, 400);
+    unchanged();
+
+    // A valid priority does not buy an invalid prompt a write either.
+    assertRefused(() => updatePendingTask(db, task.id, { priority: 7, prompt: 42 }), /prompt must be a string/, 400);
+    unchanged();
+
+    assertRefused(() => updatePendingTask(db, task.id, {}), /No valid fields to update/, 400);
+    unchanged();
+  } finally { closeDb({ db }); }
+});
+
+test('updatePendingTask refuses a pinned prompt while allowing priority alone', () => {
+  const { db } = makeDb();
+  try {
+    const issue = createTask(db, { kind: 'github_issue', prompt: 'issue body', priority: 2 });
+    const spec = createTask(db, {
+      kind: 'spec',
+      prompt: JSON.stringify(createInlineTaskInput('Spec title', 'spec body')),
+      priority: 3,
+    });
+    for (const task of [issue, spec]) {
+      assertRefused(() => updatePendingTask(db, task.id, { priority: 8, prompt: 'edited input' }), /immutable/i, 409);
+      const stored = getTask(db, task.id);
+      assert.equal(stored.priority, task.priority, 'the refused patch must not carry the priority through');
+      assert.equal(stored.prompt, task.prompt);
+
+      // Priority alone is not task input, so it stays editable on a pinned row.
+      assert.equal(updatePendingTask(db, task.id, { priority: 8 }).priority, 8);
+      assert.equal(getTask(db, task.id).prompt, task.prompt);
+    }
+  } finally { closeDb({ db }); }
+});
+
+test('updatePendingTask refuses a non-pending task and leaves it untouched', () => {
+  const { db } = makeDb();
+  try {
+    const task = createTask(db, { kind: 'prompt', prompt: 'original prompt', priority: 1 });
+    claimNextTask(db, 'worker-1');
+
+    assertRefused(() => updatePendingTask(db, task.id, { priority: 5, prompt: 'changed' }), /'running' status/, 409);
+    const stored = getTask(db, task.id);
+    assert.equal(stored.status, 'running');
+    assert.equal(stored.priority, 1);
+    assert.equal(stored.prompt, 'original prompt');
+  } finally { closeDb({ db }); }
+});
+
+test('updatePendingTask reports a missing task as not found', () => {
+  const { db } = makeDb();
+  try {
+    assertRefused(() => updatePendingTask(db, '00000000-0000-4000-8000-000000000000', { priority: 1 }), /not found/, 404);
+    assertRefused(() => updatePendingTask(db, '00000000-0000-4000-8000-000000000000', { prompt: 'x' }), /not found/, 404);
+  } finally { closeDb({ db }); }
+});
+
+test('the single-field helpers apply the same pending-only invariant', () => {
+  const { db } = makeDb();
+  try {
+    const plain = createTask(db, { kind: 'prompt', prompt: 'original prompt', priority: 1 });
+    assert.equal(updateTaskPriority(db, plain.id, 6).priority, 6);
+    assert.equal(updateTaskPrompt(db, plain.id, 'single field prompt').prompt, 'single field prompt');
+
+    const issue = createTask(db, { kind: 'github_issue', prompt: 'issue body', priority: 2 });
+    assertRefused(() => updateTaskPrompt(db, issue.id, 'edited input'), /immutable/i, 409);
+    assert.equal(updateTaskPriority(db, issue.id, 5).priority, 5);
+
+    // Moving the first row to another status must refuse both helpers.
+    claimNextTask(db, 'worker-1');
+    const claimed = listTasks(db).find((row) => row.status === 'running');
+    assertRefused(() => updateTaskPriority(db, claimed.id, 1), /status/, 409);
+    assertRefused(() => updateTaskPrompt(db, claimed.id, 'nope'), /status/, 409);
+    assertRefused(() => updateTaskPriority(db, '00000000-0000-4000-8000-000000000000', 1), /not found/, 404);
   } finally { closeDb({ db }); }
 });

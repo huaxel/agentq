@@ -1638,23 +1638,101 @@ function pruneTask(db, taskId) {
 
 // --- Task updates ---
 
+/**
+ * @param {string} message
+ * @param {number} statusCode
+ * @returns {Error}
+ */
+function patchError(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+// The fields a pending task accepts a patch for. Column names come from this
+// table, never from caller input, and every value is bound as a parameter.
+const PATCHABLE_TASK_FIELDS = Object.freeze({
+  priority: {
+    column: 'priority',
+    taskInput: false,
+    validate(value) {
+      // Finite numbers only. Coercing with Number() turned '9', true and '' into
+      // a scheduling priority, so a malformed request could reorder the queue.
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw patchError('priority must be a finite number', 400);
+      }
+      return value;
+    },
+  },
+  prompt: {
+    column: 'prompt',
+    taskInput: true,
+    validate(value) {
+      if (typeof value !== 'string') throw patchError('prompt must be a string', 400);
+      return value;
+    },
+  },
+});
+
+// The write refused. Read the row only to say why: the refusal already
+// happened, so this read cannot open a check-then-write window.
+function patchRefusal(db, taskId, supplied) {
+  const names = supplied.map(({ name }) => name).join(', ');
+  const task = db.prepare('SELECT id, status, kind, issue_num FROM tasks WHERE id = ?').get(taskId);
+  if (!task) return patchError(`Task ${taskId} not found`, 404);
+  const touchesInput = supplied.some(({ name }) => PATCHABLE_TASK_FIELDS[name].taskInput);
+  if (touchesInput && (task.kind === 'github_issue' || task.kind === 'spec' || task.issue_num != null)) {
+    return patchError('Pinned task input is immutable; enqueue a new task for changed requirements.', 409);
+  }
+  return patchError(`Cannot change ${names} of task in '${task.status}' status`, 409);
+}
+
+/**
+ * Apply the supplied fields to one pending task in a single conditional write.
+ *
+ * Every value is validated before SQL is composed, so an invalid field leaves
+ * the valid ones unwritten too. The pending-only and pinned-input rules live in
+ * the UPDATE's own WHERE clause: a task claimed or pinned between validation and
+ * the write is refused rather than overwritten. Returns the updated row.
+ *
+ * @param {Record<string, any>} db
+ * @param {string} taskId
+ * @param {{ priority?: unknown, prompt?: unknown }} fields
+ * @returns {Record<string, any>}
+ */
+function updatePendingTask(db, taskId, fields) {
+  const supplied = [];
+  for (const name of Object.keys(PATCHABLE_TASK_FIELDS)) {
+    const value = fields[name];
+    // null/undefined mean "not supplied" — the meaning an explicit null had
+    // before (the old route tested `!= null`) — and anything else must validate.
+    if (value == null) continue;
+    supplied.push({ name, value: PATCHABLE_TASK_FIELDS[name].validate(value) });
+  }
+  if (!supplied.length) throw patchError('No valid fields to update (priority, prompt)', 400);
+
+  const assignments = supplied.map(({ name }) => `${PATCHABLE_TASK_FIELDS[name].column} = ?`).join(', ');
+  const conditions = ['id = ?'];
+  const values = [...supplied.map(({ value }) => value), taskId];
+  if (supplied.some(({ name }) => PATCHABLE_TASK_FIELDS[name].taskInput)) {
+    // Pinned input is the executor's contract; only the priority may move.
+    conditions.push("kind NOT IN ('github_issue', 'spec')", 'issue_num IS NULL');
+  }
+  conditions.push("status = 'pending'");
+
+  const updated = db.prepare(
+    `UPDATE tasks SET ${assignments} WHERE ${conditions.join(' AND ')} RETURNING *`,
+  ).get(...values);
+  if (updated) return updated;
+  throw patchRefusal(db, taskId, supplied);
+}
+
 function updateTaskPriority(db, taskId, priority) {
-  const task = db.prepare('SELECT id, status FROM tasks WHERE id = ?').get(taskId);
-  if (!task) throw new Error(`Task ${taskId} not found`);
-  if (task.status !== 'pending') throw new Error(`Cannot change priority of task in '${task.status}' status`);
-  db.prepare('UPDATE tasks SET priority = ? WHERE id = ?').run(priority, taskId);
-  return db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
+  return updatePendingTask(db, taskId, { priority });
 }
 
 function updateTaskPrompt(db, taskId, prompt) {
-  const task = db.prepare('SELECT id, status, kind, issue_num FROM tasks WHERE id = ?').get(taskId);
-  if (!task) throw new Error(`Task ${taskId} not found`);
-  if (task.kind === 'github_issue' || task.kind === 'spec' || task.issue_num != null) {
-    throw new Error('Pinned task input is immutable; enqueue a new task for changed requirements.');
-  }
-  if (task.status !== 'pending') throw new Error(`Cannot change prompt of task in '${task.status}' status`);
-  db.prepare('UPDATE tasks SET prompt = ? WHERE id = ?').run(prompt, taskId);
-  return db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
+  return updatePendingTask(db, taskId, { prompt });
 }
 
 // --- Bulk operations ---
@@ -2011,6 +2089,7 @@ module.exports = {
   hasExpiredTasks,
   pruneCompletedTasks,
   pruneTask,
+  updatePendingTask,
   updateTaskPriority,
   updateTaskPrompt,
   bulkApproveTasks,

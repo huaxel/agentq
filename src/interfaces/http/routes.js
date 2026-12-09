@@ -524,15 +524,12 @@ async function handleRequest(req, res, db, resolveAutoModel = null, options = {}
       const id = pathname.split('/')[3];
       try {
         const body = await jsonObjectBody(req);
-        let task;
-        if (body.priority != null) {
-          task = dbModule.updateTaskPriority(db, id, Number(body.priority));
-        } else if (body.prompt != null) {
-          task = dbModule.updateTaskPrompt(db, id, String(body.prompt));
-        } else {
-          return sendError(res, 'No valid fields to update (priority, prompt)', 400);
-        }
-        task = publicTask(task);
+        // One validated, pending-only update: both supplied fields land or
+        // neither does, and the event below fires only when it was applied.
+        const task = publicTask(dbModule.updatePendingTask(db, id, {
+          priority: body.priority,
+          prompt: body.prompt,
+        }));
         broadcastSse('task-updated', task);
         return sendJson(res, task);
       } catch (e) { return sendError(res, e.message, e.statusCode || 400); }
