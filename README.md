@@ -212,17 +212,6 @@ usage remain in `AGENTQ_HOME` and are not part of the repository.
 
 ## Development
 
-```bash
-npm run check        # lint + type-check + tests
-npm run ci           # check + build dashboard/CSVs
-npm run verify       # verify the user's AGENTQ_HOME after scoring changes
-npm run verify:fixtures # check the synthetic golden regression in testdata/home
-
-# Optional aliases
-just ci
-just --list          # every alias (thin wrappers over the npm scripts)
-```
-
 `npm run typecheck` is two scoped gates, not a whole-tree TypeScript port.
 `tsc --noEmit` checks only the JavaScript files that opt in with `// @ts-check`
 (today `src/core/path-health.js`); `scripts/check-js-syntax.js` runs
