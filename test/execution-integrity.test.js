@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { executeJob } = require('../src/runners/execute.js');
+const { executeJob, snapshotIdentity } = require('../src/runners/execute.js');
 const { SqliteSource } = require('./helpers/pinned-issue.js');
 const { emitResult, resultPayload } = require('./helpers/result-file.js');
 const dbModule = require('../src/queue/db.js');
@@ -333,3 +333,28 @@ for (const sandboxed of [false, true]) {
     });
   }
 }
+
+// A loaded host can miss the snapshot's wall-clock budget on byte-identical
+// work, and the resulting "identity unavailable" was silently recorded as a
+// model outcome (`unverified`) rather than as a busy machine. Reproduced by
+// delaying each git call 500ms in a fixture where `test -f proof` passes: both
+// captures returned `snapshot-timeout` and the job finished `unverified`.
+test('a timed-out identity capture is retried once, other reasons are not', () => {
+  const ok = { available: true, reason: null, digest: 'same' };
+  const timedOut = { available: false, reason: 'snapshot-timeout' };
+
+  const calls = [];
+  const capturesThenSucceeds = (_cwd, options) => {
+    calls.push(options ?? null);
+    return calls.length === 1 ? timedOut : ok;
+  };
+  assert.equal(snapshotIdentity('/worktree', capturesThenSucceeds), ok);
+  assert.deepEqual(calls, [null, { maxMs: 15_000 }]);
+
+  // A definite answer is not retried: only a timeout is "we do not know yet".
+  const notRetried = [];
+  const captureOf = (result) => () => { notRetried.push(1); return result; };
+  assert.equal(snapshotIdentity('/worktree', captureOf(ok)).available, true);
+  assert.equal(snapshotIdentity('/worktree', captureOf({ available: false, reason: 'not-repository-root' })).reason, 'not-repository-root');
+  assert.equal(notRetried.length, 2);
+});
