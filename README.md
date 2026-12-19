@@ -186,6 +186,7 @@ install from any `pi` on `PATH`.
 - [Knowledge factory: store, CLI, and gate](docs/knowledge-factory.md)
 - [Knowledge factory design rationale](docs/knowledge-factories-design.md)
 - [Model tier policy](.agents/skills/agentq/references/MODEL-TIERS.md)
+- [Reading and writing Google Sheets: gsheet CLI](docs/gsheet.md)
 
 [AGENTS.md](AGENTS.md) is the contributor entry point: the contracts the checks
 enforce, the Node requirement, and the verification commands.
