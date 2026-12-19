@@ -72,3 +72,20 @@ v2.1 rows). Most likely a pre-v2.1 percentage era (v1/v2), but the exact
 vintage is unconfirmed: AA's API needs a key and the v2 board renders the
 same Elo table. Until AA access (or an archived v1 board) pins the vintage,
 no GDPval figure — vendor, paper, or board — can be placed on this column.
+
+## The live Google Sheet is not a registry source
+
+Checked 2026-12-19 against the shared `ModelBenchmark` workbook while adding
+`bin/gsheet.js`: its `Inputs` tab has 12 columns — `rank, Model, AA_slug,
+ECI_slug, INT_AA, ECI, Blended $/1M, Cache $/1M, Input $/1M, Output $/1M, Cost,
+Speed` — and **none of the ten per-benchmark columns** this registry needs
+(`gdpval`, `terminalBench`, `tau3Banking`, `aaLcr`, `aaOmni`, `hle`, `gpqa`,
+`sciCode`, `critPt`, `apexAgents`). Only the three prices, `aaSlug` and `speed`
+overlap; `speed` is empty there.
+
+So do not write a Sheet → `benchmark-inputs.json` exporter. A reading of that
+tab would emit ten nulls per model, and the ranking excludes null fields, so the
+output would be a registry that scores nothing. The fill paths stay
+`scripts/export-from-xlsx.py` over `ModelBenchmark_v4.xlsx` and
+`src/roi-tracker/collect/aa-propose.js`. Revisit only if the workbook grows the
+benchmark columns (or if the xlsx bridge is retired in favour of the Sheet).
