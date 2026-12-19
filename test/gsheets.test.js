@@ -22,6 +22,7 @@ const { parseTsv, formatTsv } = require('../src/lib/gsheets/tsv.js');
 const auth = require('../src/lib/gsheets/auth.js');
 const api = require('../src/lib/gsheets/api.js');
 const verify = require('../src/lib/gsheets/verify.js');
+const formulas = require('../src/lib/gsheets/formulas.js');
 const { run, parseArgs, spreadsheetIdFrom, UsageError } = require('../bin/gsheet.js');
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gsheet-'));
@@ -734,6 +735,116 @@ test('append --verify checks the range the API reports, not the table marker', a
   assert.ok(reads.every((url) => url.includes('Sheet1!A5%3AB5')), reads.join('\n'));
 });
 
+test('put --expect-file writes when the target still holds what was read', async () => {
+  const dir = tempDir();
+  const payload = path.join(dir, 'rows.tsv');
+  const expected = path.join(dir, 'expected.tsv');
+  fs.writeFileSync(payload, 'a\tb\n1\t2\n');
+  fs.writeFileSync(expected, 'a\tb\n1\t2\n');
+  const { impl, calls } = fakeFetch((url) => {
+    if (url.includes('valueRenderOption=')) {
+      return { body: JSON.stringify({ values: [['a', 'b'], ['1', '2']] }) };
+    }
+    return { body: JSON.stringify({ updates: { updatedRange: 'Sheet1!A1:B2', updatedCells: 4 } }) };
+  });
+
+  const output = await run(
+    ['put', 'SID', 'Sheet1!A1:B2', '--file', payload, '--expect-file', expected, '--user'],
+    { env: { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' }, fetchImpl: impl },
+  );
+  assert.match(output, /wrote 2 row\(s\), 4 cell\(s\) at Sheet1!A1:B2/);
+  // Two reads (FORMULA and UNFORMATTED_VALUE) precede the single write.
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((call) => call.init.method), ['GET', 'GET', 'PUT']);
+});
+
+test('put --expect-file refuses to overwrite a cell that changed', async () => {
+  const dir = tempDir();
+  const payload = path.join(dir, 'rows.tsv');
+  const expected = path.join(dir, 'expected.tsv');
+  fs.writeFileSync(payload, 'a\tb\n1\t2\n');
+  fs.writeFileSync(expected, 'a\tb\n1\t2\n');
+  const { impl, calls } = fakeFetch((url) => {
+    if (url.includes('valueRenderOption=')) {
+      // Someone edited B2 after the caller read the range.
+      return { body: JSON.stringify({ values: [['a', 'b'], ['1', 'ZZ']] }) };
+    }
+    return { body: JSON.stringify({ updates: { updatedRange: 'Sheet1!A1:B2', updatedCells: 4 } }) };
+  });
+
+  await assert.rejects(
+    run(['put', 'SID', 'Sheet1!A1:B2', '--file', payload, '--expect-file', expected, '--user'], {
+      env: { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' },
+      fetchImpl: impl,
+    }),
+    (error) => {
+      assert.equal(error instanceof UsageError, false);
+      assert.match(error.message, /1 of 4 cell\(s\) at Sheet1!A1:B2 changed since you last read them; refusing to write/);
+      assert.match(error.message, /Sheet1!B2: expected "2", found "ZZ"/);
+      return true;
+    },
+  );
+  // The guard failed before the write: only the two comparison reads ran.
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((call) => call.init.method === 'GET'));
+});
+
+test('put --expect-file with an empty file guards blank cells instead of skipping them', async () => {
+  const dir = tempDir();
+  const payload = path.join(dir, 'rows.tsv');
+  const expected = path.join(dir, 'empty.tsv');
+  fs.writeFileSync(payload, 'new\n');
+  fs.writeFileSync(expected, '');
+  let occupied = true;
+  const { impl, calls } = fakeFetch((url) => {
+    if (url.includes('valueRenderOption=')) {
+      return { body: JSON.stringify(occupied ? { values: [['existing']] } : {}) };
+    }
+    return { body: JSON.stringify({ updates: { updatedRange: 'Inputs!B32', updatedCells: 1 } }) };
+  });
+  const context = { env: { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' }, fetchImpl: impl };
+
+  await assert.rejects(
+    run(['put', 'SID', 'Inputs!B32', '--file', payload, '--expect-file', expected], context),
+    /Inputs!B32: expected "", found "existing"/,
+  );
+  assert.equal(calls.length, 2, 'the stale write must not run');
+
+  occupied = false;
+  const output = await run(['put', 'SID', 'Inputs!B32', '--file', payload, '--expect-file', expected], context);
+  assert.match(output, /wrote 1 row\(s\), 1 cell\(s\) at Inputs!B32/);
+  assert.equal(calls.at(-1).init.method, 'PUT');
+});
+
+test('--expect-file validates command and shape before any credential or network call', async () => {
+  const dir = tempDir();
+  const payload = path.join(dir, 'rows.tsv');
+  const wider = path.join(dir, 'wider.tsv');
+  const taller = path.join(dir, 'taller.tsv');
+  fs.writeFileSync(payload, 'a\tb\n');
+  fs.writeFileSync(wider, 'a\tb\tc\n');
+  fs.writeFileSync(taller, 'a\nb\n');
+  const exploding = async () => {
+    throw new Error('fetch must not run for a usage error');
+  };
+  const context = { env: { AGENTQ_HOME: dir }, fetchImpl: exploding };
+
+  await assert.rejects(
+    run(['append', 'SID', 'Sheet1!A1:B1', '--file', payload, '--expect-file', payload], context),
+    (error) => error instanceof UsageError && /--expect-file is only valid with put/.test(error.message),
+  );
+  await assert.rejects(
+    run(['put', 'SID', 'Sheet1!A1:B1', '--file', payload, '--expect-file', wider], context),
+    (error) => error instanceof UsageError && /--expect-file row 1 has 3 column\(s\) but the payload row has 2/.test(error.message),
+  );
+  await assert.rejects(
+    run(['put', 'SID', 'Sheet1!A1:B1', '--file', payload, '--expect-file', taller], context),
+    (error) => error instanceof UsageError && /--expect-file has 2 row\(s\) but the payload has 1/.test(error.message),
+  );
+  const dry = await run(['put', 'SID', 'Sheet1!A1:B1', '--file', payload, '--expect-file', payload, '--dry-run'], context);
+  assert.match(dry, /dry-run: would put 1 row\(s\), 2 cell\(s\) at Sheet1!A1:B1 \(RAW\) in SID if expected cells still match/);
+});
+
 // Every other test injects fetchImpl, which proves the client but not the
 // program: argument parsing, exit codes, the token cache and the wire format are
 // only exercised when the real entry point runs. There is no Google credential
@@ -921,4 +1032,186 @@ test('append --verify refuses when the API does not say where the rows landed', 
   // Refused after the single write: no read-back was attempted.
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /:append\?/);
+});
+
+test('parseRangeRefs reads the reference shapes a real workbook contains', () => {
+  // Copied from the workbook: `;` separates arguments, and the fixed ranges are
+  // the ones that broke it.
+  const filter = '=FILTER(Sub_Rates!$L$2:$L$52;Sub_Rates!$A$2:$A$52=A40;Sub_Rates!$B$2:$B$52=D40)';
+  assert.deepEqual(
+    formulas.parseRangeRefs(filter).map((ref) => [ref.sheet, ref.startRow, ref.endRow, ref.columns]),
+    [
+      ['Sub_Rates', 2, 52, 'L:L'],
+      ['Sub_Rates', 2, 52, 'A:A'],
+      ['Sub_Rates', 2, 52, 'B:B'],
+    ],
+  );
+
+  // An open range cannot fall short, so it is not reported: `$F$2:$F`.
+  const score = '=IFERROR(0,5*(F2-MIN($F$2:$F))/(MAX($F$2:$F)-MIN($F$2:$F))+0,5*(G2-MIN($G$2:$G)))';
+  assert.deepEqual(formulas.parseRangeRefs(score), []);
+
+  // But a closed one is, qualified or local.
+  assert.deepEqual(
+    formulas.parseRangeRefs('=XLOOKUP(B2,Inputs!$B$2:$B$31,$G$2:$G$31)').map((ref) => [ref.sheet, ref.endRow]),
+    [['Inputs', 31], [null, 31]],
+  );
+  assert.deepEqual(
+    formulas.parseRangeRefs("='Agent Analysis'!A1:B2").map((ref) => ref.sheet),
+    ['Agent Analysis'],
+  );
+  assert.deepEqual(formulas.parseRangeRefs('=A1+B2').length, 0, 'single cells are not ranges');
+});
+
+test('classifyReference separates wrong-now from wrong-on-the-next-row', () => {
+  const { classifyReference } = require('../src/lib/gsheets/audit.js');
+  assert.equal(classifyReference(51, 52), 'drops-rows'); // the Sub_Rates bug
+  assert.equal(classifyReference(52, 52), 'no-headroom'); // today's brittle case
+  assert.equal(classifyReference(200, 52), null); // headroom
+  assert.equal(classifyReference(2, 0), null); // empty tab
+});
+
+test('audit quotes whole-tab ranges so a tab name with a space is readable', async () => {
+  const dir = tempDir();
+  const urls = [];
+  const { impl } = fakeFetch((url) => {
+    urls.push(url);
+    if (url.includes('fields=properties.title')) {
+      return {
+        body: JSON.stringify({
+          sheets: [
+            { properties: { title: 'Agent Analysis', sheetId: 1 } },
+            { properties: { title: "Bob's Sheet", sheetId: 2 } },
+          ],
+        }),
+      };
+    }
+    return { body: JSON.stringify({ valueRanges: [] }) };
+  });
+
+  await run(['audit', 'SID'], { env: { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' }, fetchImpl: impl });
+  const reads = urls.filter((url) => url.includes('values:batchGet'));
+  assert.equal(reads.length, 2);
+  for (const url of reads) {
+    assert.ok(url.includes("ranges=%27Agent+Analysis%27"), url);
+    assert.ok(url.includes("ranges=%27Bob%27%27s+Sheet%27"), url);
+  }
+});
+
+test('audit reports the reference that already drops rows, grouped once', async () => {
+  const dir = tempDir();
+  // Two tabs: a source with 3 data rows, and a consumer whose range stops at row 2,
+  // plus a local range with headroom that must not be reported.
+  const request = (url) => {
+    if (url.includes('fields=properties.title')) {
+      return {
+        body: JSON.stringify({
+          sheets: [{ properties: { title: 'Rate', sheetId: 1 } }, { properties: { title: 'Use', sheetId: 2 } }],
+        }),
+      };
+    }
+    if (url.includes('valueRenderOption=FORMULA')) {
+      return {
+        body: JSON.stringify({
+          valueRanges: [
+            { range: 'Rate!A1:B3', values: [['a', 'b'], ['x', '1'], ['y', '2']] },
+            {
+              range: 'Use!A1:A2',
+              values: [['=FILTER(Rate!$B$2:$B$2;Rate!$A$2:$A$2=A1)'], ['=SUM($Z$2:$Z$50)']],
+            },
+          ],
+        }),
+      };
+    }
+    return {
+      body: JSON.stringify({
+        valueRanges: [
+          { range: 'Rate!A1:B3', values: [['a', 'b'], ['x', '1'], ['y', '2']] },
+          { range: 'Use!A1:A2', values: [['1'], ['2']] },
+        ],
+      }),
+    };
+  };
+  const { impl } = fakeFetch(request);
+
+  const report = await run(['audit', 'SID', '--json'], {
+    env: { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' },
+    fetchImpl: impl,
+  });
+  const parsed = JSON.parse(report.output);
+  assert.equal(report.exitCode, 1, 'findings must not report success');
+  // Rate holds 3 rows; the range stops at row 2.
+  // Both references in the formula stop at row 2 while `Rate` holds 3 rows.
+  const dropping = parsed.findings.filter((entry) => entry.status === 'drops-rows');
+  assert.deepEqual(dropping.map((entry) => entry.reference).sort(), ['Rate!$A$2:$A$2', 'Rate!$B$2:$B$2']);
+  assert.ok(dropping.every((entry) => entry.referencedRows === 3));
+  assert.deepEqual(dropping[0].cells, ['A1'], 'one cell, not one entry per reference');
+  // The local `$Z$2:$Z$50` has headroom and stays out of the report.
+  assert.equal(parsed.findings.some((entry) => entry.reference.includes('$Z$')), false);
+});
+
+test('audit prints a table and exits 1, or reports clean and exits 0', async () => {
+  const dir = tempDir();
+  const clean = fakeFetch((url) => {
+    if (url.includes('fields=properties.title')) {
+      return { body: JSON.stringify({ sheets: [{ properties: { title: 'Rate', sheetId: 1 } }] }) };
+    }
+    const valueRanges = [{ range: 'Rate!A1:A2', values: [['ok'], ['1']] }];
+    return { body: JSON.stringify(url.includes('FORMULA') ? { valueRanges: [{ range: 'Rate!A1:A2', values: [['x'], ['1']] }] } : { valueRanges }) };
+  });
+  const env = { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' };
+  const result = await run(['audit', 'SID'], { env, fetchImpl: clean.impl });
+  assert.equal(typeof result, 'string');
+  assert.match(result, /no brittle lookups across 1 tab\(s\)/);
+});
+
+test('the real CLI process exits 1 for audit findings and 0 when clean', async () => {
+  const dir = tempDir();
+  let brittle = true;
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    if (req.url.includes('fields=properties.title')) {
+      res.end(JSON.stringify({ sheets: [{ properties: { title: 'Rate', sheetId: 1 } }] }));
+      return;
+    }
+    const formula = brittle ? '=SUM($Z$2:$Z$2)' : '=SUM($Z$2:$Z$50)';
+    if (req.url.includes('valueRenderOption=FORMULA')) {
+      res.end(JSON.stringify({ valueRanges: [{ range: 'Rate!A1:A2', values: [[formula], ['x']] }] }));
+      return;
+    }
+    res.end(JSON.stringify({ valueRanges: [{ range: 'Rate!A1:A2', values: [['1'], ['2']] }] }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const env = {
+    ...process.env,
+    AGENTQ_HOME: dir,
+    GOOGLE_ACCESS_TOKEN: 'audit-token',
+    GSHEET_API_BASE: `http://127.0.0.1:${port}/v4/spreadsheets`,
+  };
+  const audit = () => new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'gsheet.js'), 'audit', 'SID', '--all'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.on('close', (status) => resolve({ status, stdout }));
+  });
+
+  try {
+    const found = await audit();
+    assert.equal(found.status, 1, 'findings must exit 1, not crash and not succeed');
+    assert.match(found.stdout, /^status\ttab\treference\treads\trows\tcells/m);
+    assert.match(found.stdout, /no-headroom\tRate\t\$Z\$2:\$Z\$2\tRate\t2\tA1/);
+
+    brittle = false;
+    const clean = await audit();
+    assert.equal(clean.status, 0);
+    assert.match(clean.stdout, /no brittle lookups across 1 tab\(s\)/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

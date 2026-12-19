@@ -100,6 +100,28 @@ number format hides precision, may report a mismatch. A mismatch is worth
 reading, not dismissing — it is the only signal that separates "accepted" from
 "correct".
 
+## Refusing to overwrite a changed cell (`--expect-file`)
+
+`put` can make a write conditional on the target still holding what you last
+read, as a compare-and-swap guard against a concurrent edit. Pass the TSV you
+just read as `--expect-file`: the CLI reads the target first and exits **1**
+without writing when any cell being overwritten disagrees.
+
+```bash
+npm run gsheet -- get <id|url> 'Inputs!B32' > expected.tsv
+npm run gsheet -- put <id|url> 'Inputs!B32' --file new.tsv --user --expect-file expected.tsv
+# gsheet: 1 of 1 cell(s) at Inputs!B32 changed since you last read them; refusing to write:
+#   Inputs!B32: expected "7", found "8"
+```
+
+Every cell the payload overwrites is guarded. An **empty** `--expect-file` means
+"expect these cells to be blank", not "skip the guard"; Sheets drops trailing
+empty cells from a read, so a shorter expected file is padded with empty cells.
+An expected file taller or wider than the payload is refused as a usage error
+because those cells would silently go unchecked. Comparison uses the same
+formula/value and locale-tolerant number rules as `--verify`. `--dry-run` reports
+the guard without reading the sheet.
+
 ## Testing without Google (`GSHEET_API_BASE`)
 
 `GSHEET_API_BASE` overrides the API root (default
@@ -134,6 +156,37 @@ while maintaining a real workbook:
 
 Neither is detectable from the values alone once an error is masked by
 `IFERROR`; `--formula` reads the formulas so you can check the ranges themselves.
+
+### Finding them without opening the sheet (`audit`)
+
+`gsheet audit` reads every formula in the workbook and compares each row-bounded
+range with the tab it reads, so both failures above are reported instead of
+hunted for:
+
+```bash
+npm run gsheet -- audit <id|url>          # cross-tab lookups (the reported class)
+npm run gsheet -- audit <id|url> --all    # also ranges local to their own tab
+npm run gsheet -- audit <id|url> --json
+```
+
+It prints one line per distinct reference and exits **1** when it finds any:
+
+```
+status       tab   reference            reads      rows  cells
+drops-rows   Score Inputs!$B$2:$B$31    Inputs     34    C2 D7
+no-headroom  subs  Sub_Rates!$L$2:$L$52 Sub_Rates  52    E40 F40
+```
+
+- `drops-rows` — the range stops **before** the data ends: wrong today, and the
+  silent kind, because the missing rows usually surface as `#N/A` or nothing.
+- `no-headroom` — the range ends exactly at the last data row: right today, and
+  wrong the moment a row is appended.
+- `unknown-tab` — the reference names a tab that does not exist.
+
+Ranges that reach past the data are not reported; open-ended ranges (`$B$2:$B`,
+`B:B`) cannot fall short and are skipped, as are single cells. References are
+grouped, so sixty rows sharing one bad range produce one finding listing which
+cells to look at rather than sixty lines.
 
 ## Bounds
 

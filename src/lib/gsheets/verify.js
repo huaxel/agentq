@@ -98,12 +98,17 @@ function cellMatches(expected, formula, value) {
 }
 
 /**
- * Compare a written range with the rows that were sent.
+ * Read a range and compare it with the rows that were expected.
+ *
+ * Both a read-back check (`verifyWrite`) and a compare-and-swap guard
+ * (`verifyExpected`) ask the same question — does the sheet hold these rows? —
+ * so they share the comparison, including the formula/value fallback and the
+ * locale-tolerant number match.
  *
  * @param {{ token: string, spreadsheetId: string, range: string, rows: unknown[][], fetchImpl?: Function }} opts
  * @returns {Promise<{ checked: number, mismatches: { cell: string, expected: string, actual: string }[] }>}
  */
-async function verifyWrite({ token, spreadsheetId, range, rows, fetchImpl }) {
+async function compareRange({ token, spreadsheetId, range, rows, fetchImpl }) {
   const [formulas, values] = await Promise.all([
     getValues({ token, spreadsheetId, range, valueRenderOption: 'FORMULA', fetchImpl }),
     getValues({ token, spreadsheetId, range, valueRenderOption: 'UNFORMATTED_VALUE', fetchImpl }),
@@ -128,4 +133,30 @@ async function verifyWrite({ token, spreadsheetId, range, rows, fetchImpl }) {
   return { checked, mismatches };
 }
 
-module.exports = { verifyWrite, cellMatches, numericCandidates, normalize };
+/**
+ * Compare a written range with the rows that were sent.
+ *
+ * @param {{ token: string, spreadsheetId: string, range: string, rows: unknown[][], fetchImpl?: Function }} opts
+ * @returns {Promise<{ checked: number, mismatches: { cell: string, expected: string, actual: string }[] }>}
+ */
+async function verifyWrite(opts) {
+  return compareRange(opts);
+}
+
+/**
+ * Compare a range with the content a caller last read before overwriting it.
+ *
+ * `rows` is the shape of the pending write, so every cell being overwritten is
+ * guarded. `expected` is what the caller last read; Sheets trims trailing empty
+ * cells from a read, so a missing cell means the caller expected it to be empty
+ * and it is still compared that way — not skipped.
+ *
+ * @param {{ token: string, spreadsheetId: string, range: string, rows: unknown[][], expected: unknown[][], fetchImpl?: Function }} opts
+ * @returns {Promise<{ checked: number, mismatches: { cell: string, expected: string, actual: string }[] }>}
+ */
+async function verifyExpected({ token, spreadsheetId, range, rows, expected, fetchImpl }) {
+  const padded = rows.map((row, rowIndex) => row.map((_, columnIndex) => expected?.[rowIndex]?.[columnIndex] ?? ''));
+  return compareRange({ token, spreadsheetId, range, rows: padded, fetchImpl });
+}
+
+module.exports = { verifyWrite, verifyExpected, cellMatches, numericCandidates, normalize };

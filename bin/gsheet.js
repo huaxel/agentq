@@ -6,10 +6,11 @@
  *
  *   gsheet get       <id|url> <range> [--json] [--formula]
  *   gsheet batch-get <id|url> <range> [range...] [--json] [--formula]
- *   gsheet put       <id|url> <range> [--file PATH | --stdin] [--user] [--dry-run] [--verify]
+ *   gsheet put       <id|url> <range> [--file PATH | --stdin] [--expect-file PATH] [--user] [--dry-run] [--verify]
  *   gsheet append    <id|url> <range> [--file PATH | --stdin] [--user] [--dry-run] [--verify]
  *   gsheet clear     <id|url> <range> [--dry-run]
  *   gsheet copy      <id|url> <source-range> <dest-range> [--paste TYPE] [--dry-run] [--verify]
+ *   gsheet audit     <id|url> [--all] [--json]
  *   gsheet tabs      <id|url>
  *   gsheet login     [--client-id ID --client-secret SECRET] [--no-open]
  *   gsheet whoami
@@ -27,7 +28,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { homeDataDir } = require('../src/lib/home.js');
 const { parseTsv, formatTsv } = require('../src/lib/gsheets/tsv.js');
-const { verifyWrite } = require('../src/lib/gsheets/verify.js');
+const { verifyWrite, verifyExpected } = require('../src/lib/gsheets/verify.js');
+const { auditSpreadsheet } = require('../src/lib/gsheets/audit.js');
 const { getAccessToken, describeCredential, loginInstalledApp } = require('../src/lib/gsheets/auth.js');
 const {
   PASTE_TYPES,
@@ -45,10 +47,11 @@ const {
 const USAGE = `Usage:
   gsheet get       [id|url] <range> [--json] [--formula]
   gsheet batch-get <id|url|-> <range> [range...] [--json] [--formula]
-  gsheet put       [id|url] <range> [--file PATH | --stdin] [--user] [--dry-run] [--verify]
+  gsheet put       [id|url] <range> [--file PATH | --stdin] [--expect-file PATH] [--user] [--dry-run] [--verify]
   gsheet append    [id|url] <range> [--file PATH | --stdin] [--user] [--dry-run] [--verify]
   gsheet clear     [id|url] <range> [--dry-run]
   gsheet copy      [id|url] <source-range> <dest-range> [--paste normal|formula|values|format] [--dry-run] [--verify]
+  gsheet audit     [id|url] [--all] [--json]
   gsheet tabs      [id|url]
   gsheet login     [--client-id ID --client-secret SECRET] [--no-open]
   gsheet whoami
@@ -61,6 +64,8 @@ Options:
   --paste TYPE       paste mode for copy: normal (default), formula, values, format
   --dry-run          validate and print what a write/clear/copy would send without mutating
   --verify           read the written range back and fail if a cell disagrees
+  --all              audit also the ranges local to their own tab
+  --expect-file PATH fail before writing if the target does not hold this TSV
   --file PATH        read the TSV payload from PATH instead of stdin
   --stdin            read the TSV payload from stdin (the default when no --file)
   --no-cache         ignore the cached access token
@@ -103,6 +108,7 @@ function parseArgs(argv) {
   const positional = [];
   const withValue = {
     '--file': 'file',
+    '--expect-file': 'expectFile',
     '--token-file': 'tokenFile',
     '--oauth-file': 'oauthFile',
     '--paste': 'paste',
@@ -119,6 +125,7 @@ function parseArgs(argv) {
     '--no-open',
     '--dry-run',
     '--verify',
+    '--all',
     '--help',
   ]);
   for (let i = 0; i < argv.length; i++) {
@@ -257,6 +264,20 @@ function checkPayloadShape({ command, range, rows }) {
 }
 
 /**
+ * Format mismatches one per line, capped so a large range does not flood stderr.
+ *
+ * @param {{ mismatches: { cell: string, expected: string, actual: string }[] }} report
+ * @returns {string}
+ */
+function mismatchDetails(report) {
+  const shown = report.mismatches
+    .slice(0, 10)
+    .map((entry) => `  ${entry.cell}: expected ${JSON.stringify(entry.expected)}, found ${JSON.stringify(entry.actual)}`);
+  const more = report.mismatches.length > shown.length ? `\n  ... ${report.mismatches.length - shown.length} more` : '';
+  return `${shown.join('\n')}${more}`;
+}
+
+/**
  * The error a failed read-back becomes: exit 1, one line per offending cell.
  *
  * @param {{ checked: number, mismatches: { cell: string, expected: string, actual: string }[] }} report
@@ -264,12 +285,21 @@ function checkPayloadShape({ command, range, rows }) {
  * @returns {Error}
  */
 function mismatchError(report, range) {
-  const shown = report.mismatches
-    .slice(0, 10)
-    .map((entry) => `  ${entry.cell}: expected ${JSON.stringify(entry.expected)}, found ${JSON.stringify(entry.actual)}`);
-  const more = report.mismatches.length > shown.length ? `\n  ... ${report.mismatches.length - shown.length} more` : '';
   return new Error(
-    `${report.mismatches.length} of ${report.checked} cell(s) did not read back as written at ${range}:\n${shown.join('\n')}${more}`,
+    `${report.mismatches.length} of ${report.checked} cell(s) did not read back as written at ${range}:\n${mismatchDetails(report)}`,
+  );
+}
+
+/**
+ * The error a failed compare-and-swap guard becomes: nothing was written.
+ *
+ * @param {{ checked: number, mismatches: { cell: string, expected: string, actual: string }[] }} report
+ * @param {string} range
+ * @returns {Error}
+ */
+function expectationError(report, range) {
+  return new Error(
+    `${report.mismatches.length} of ${report.checked} cell(s) at ${range} changed since you last read them; refusing to write:\n${mismatchDetails(report)}`,
   );
 }
 
@@ -349,7 +379,7 @@ async function run(argv, context = {}) {
   // Validate the whole command before asking for a credential: a wrong range or
   // an empty payload is a usage mistake, and reporting it as an auth failure
   // sends the operator looking in the wrong place.
-  const known = new Set(['get', 'batch-get', 'put', 'append', 'clear', 'copy', 'tabs']);
+  const known = new Set(['get', 'batch-get', 'put', 'append', 'clear', 'copy', 'audit', 'tabs']);
   if (!known.has(command)) throw new UsageError(`unknown command ${command}`);
 
   const { spreadsheetId, rest } = resolveSheetAndRest(command, args, env);
@@ -376,6 +406,10 @@ async function run(argv, context = {}) {
     }
   }
 
+  if (options.expectFile !== undefined && command !== 'put') {
+    throw new UsageError('--expect-file is only valid with put');
+  }
+
   const rows = command === 'put' || command === 'append' ? parseTsv(readPayload(parsed, context)) : null;
   if (rows && rows.length === 0) throw new UsageError('the payload is empty');
 
@@ -384,10 +418,29 @@ async function run(argv, context = {}) {
     if (warning) (context.stderr ?? process.stderr).write(warning);
   }
 
+  // The guard's expected rows describe the cells the payload overwrites. Sheets
+  // trims trailing empty cells from a read, so shorter is fine; longer is a
+  // shape mistake that would silently leave expected cells unchecked.
+  let expectRows = null;
+  if (command === 'put' && options.expectFile !== undefined) {
+    expectRows = parseTsv(fs.readFileSync(options.expectFile, 'utf8'));
+    if (expectRows.length > rows.length) {
+      throw new UsageError(`--expect-file has ${expectRows.length} row(s) but the payload has ${rows.length}`);
+    }
+    expectRows.forEach((row, rowIndex) => {
+      if (row.length > rows[rowIndex].length) {
+        throw new UsageError(
+          `--expect-file row ${rowIndex + 1} has ${row.length} column(s) but the payload row has ${rows[rowIndex].length}`,
+        );
+      }
+    });
+  }
+
   if (dryRun) {
     if (command === 'put' || command === 'append') {
       const cells = rows.reduce((sum, row) => sum + row.length, 0);
-      return `dry-run: would ${command} ${rows.length} row(s), ${cells} cell(s) at ${rest[0]} (${valueInputOption}) in ${spreadsheetId}\n`;
+      const guard = expectRows ? ' if expected cells still match' : '';
+      return `dry-run: would ${command} ${rows.length} row(s), ${cells} cell(s) at ${rest[0]} (${valueInputOption}) in ${spreadsheetId}${guard}\n`;
     }
     if (command === 'clear') {
       return `dry-run: would clear ${rest[0]} in ${spreadsheetId}\n`;
@@ -405,6 +458,33 @@ async function run(argv, context = {}) {
     oauthFile,
     cache: !flags.has('no-cache'),
   });
+
+  if (command === 'audit') {
+    const report = await auditSpreadsheet({
+      token,
+      spreadsheetId,
+      fetchImpl: context.fetchImpl,
+      includeLocal: flags.has('all'),
+    });
+    if (flags.has('json')) {
+      return { output: `${JSON.stringify(report, null, 2)}\n`, exitCode: report.findings.length === 0 ? 0 : 1 };
+    }
+    if (report.findings.length === 0) {
+      return `no brittle lookups across ${report.tabs.length} tab(s)\n`;
+    }
+    const rows = [['status', 'tab', 'reference', 'reads', 'rows', 'cells']];
+    for (const finding of report.findings) {
+      rows.push([
+        finding.status,
+        finding.tab,
+        finding.reference,
+        finding.referencedTab,
+        finding.referencedRows === null ? '?' : finding.referencedRows,
+        finding.cells.join(' '),
+      ]);
+    }
+    return { output: `${formatTsv(rows)}\n`, exitCode: 1 };
+  }
 
   if (command === 'tabs') {
     const tabs = sheetTabs(await getSpreadsheet({ token, spreadsheetId, fetchImpl: context.fetchImpl }));
@@ -476,6 +556,20 @@ async function run(argv, context = {}) {
     return `copied ${rest[0]} -> ${rest[1]} (${pasteType}); read back ${report.checked} cell(s), all match\n`;
   }
 
+  if (command === 'put' && expectRows) {
+    // Compare-and-swap: read the target first and refuse if it no longer holds
+    // what the caller last saw, so a concurrent edit is never silently lost.
+    const report = await verifyExpected({
+      token,
+      spreadsheetId,
+      range: rest[0],
+      rows,
+      expected: expectRows,
+      fetchImpl: context.fetchImpl,
+    });
+    if (report.mismatches.length > 0) throw expectationError(report, rest[0]);
+  }
+
   const call = command === 'put' ? putValues : appendValues;
   const result = await call({
     token,
@@ -518,8 +612,15 @@ async function run(argv, context = {}) {
 
 if (require.main === module) {
   run(process.argv.slice(2)).then(
-    (output) => {
-      process.stdout.write(output);
+    (result) => {
+      // A report (audit) has an exit code of its own: findings are printed in
+      // full and the status says whether they were found, without a stack.
+      if (typeof result === 'string') {
+        process.stdout.write(result);
+        return;
+      }
+      process.stdout.write(result.output ?? '');
+      process.exitCode = result.exitCode ?? 0;
     },
     (error) => {
       process.stderr.write(`gsheet: ${error.message}\n`);
