@@ -358,3 +358,24 @@ test('a timed-out identity capture is retried once, other reasons are not', () =
   assert.equal(snapshotIdentity('/worktree', captureOf({ available: false, reason: 'not-repository-root' })).reason, 'not-repository-root');
   assert.equal(notRetried.length, 2);
 });
+
+// The retry added above must not weaken what verification means: if the worktree
+// changes between the two identity captures, the result is `unverified` however
+// the verify command exited. Nothing asserted that end to end, so a mutation
+// performed by the verify command itself is the sharpest case.
+test('a verify command that changes the worktree cannot produce a verified job', async t => {
+  const { root, repo } = fixture(t);
+  const executor = script(root, 'executor.sh', `
+    echo 'branch: main'
+  `);
+  const source = new SqliteSource(path.join(root, 'queue.sqlite'));
+  source.enqueue({ repo, issue: '42', model: 'test/model', base: 'main', trusted: true });
+  const job = await source.claimNext();
+
+  // Exits 0 (so the command "passed") while writing a file into the worktree.
+  const result = await executeJob(job, { executor, verify: 'echo changed >> proof.txt' }, source);
+  const stored = source.status()[0];
+  assert.equal(result.status, 'unverified');
+  assert.equal(stored.verified, 0);
+  assert.equal(stored.status, 'unverified');
+});

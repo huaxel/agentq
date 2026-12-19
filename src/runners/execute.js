@@ -540,6 +540,12 @@ function runVerify(command, cwd) {
 // `unverified` — the failure mode looks like a model problem, not a busy host.
 // Retry once with a wider budget: the digest comparison is untouched, so a
 // retry can turn an unknown into an answer, never a mismatch into a pass.
+//
+// Accepted cost: on a stalled host the `before` capture can now sample up to 17s
+// after the executor exits instead of 2s, so a process orphaned by a clean exit
+// has a wider window in which to write before the baseline is taken. That window
+// only opens when the first capture already timed out, which needs a host slow
+// enough that a surviving writer is the smaller problem.
 const SNAPSHOT_RETRY_MAX_MS = 15_000;
 
 function snapshotIdentity(worktree, capture = captureGitSnapshot) {
