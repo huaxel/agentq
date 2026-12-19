@@ -18,15 +18,54 @@
  * A range that reaches past the data has headroom and is reported by nothing.
  */
 
-const { batchGetValues, columnLabel, getSpreadsheet, parseA1Range, sheetTabs } = require('./api.js');
+const { batchGetValues, columnLabel, columnToIndex, getSpreadsheet, parseA1Range, sheetTabs } = require('./api.js');
 const { parseRangeRefs } = require('./formulas.js');
+
+/**
+ * How far a tab's data reaches: the last row holding any value, and the same per
+ * column.
+ *
+ * Both are needed. A range names one column (`Rate!$B$2:$B$51`) while a tab's
+ * tallest column is often a different one, so judging headroom from the tab
+ * reports a ragged tab as dropping rows it reads perfectly well.
+ *
+ * @param {unknown[][]} values
+ * @returns {{ rows: number, columns: Map<number, number> }}
+ */
+function tabExtents(values) {
+  const columns = new Map();
+  let rows = 0;
+  values.forEach((row, rowIndex) => {
+    (row ?? []).forEach((cell, columnIndex) => {
+      if (String(cell ?? '').trim() === '') return;
+      columns.set(columnIndex, rowIndex + 1);
+      if (rowIndex + 1 > rows) rows = rowIndex + 1;
+    });
+  });
+  return { rows, columns };
+}
 
 /** The last 1-based row that holds any value. */
 function lastDataRow(values) {
-  for (let index = values.length - 1; index >= 0; index--) {
-    if ((values[index] ?? []).some((cell) => String(cell ?? '').trim() !== '')) return index + 1;
-  }
-  return 0;
+  return tabExtents(values).rows;
+}
+
+/**
+ * The last data row a reference can actually read: its own column span, or the
+ * whole tab when the range names no columns (`2:52`).
+ *
+ * @param {{ rows: number, columns: Map<number, number> }} extents
+ * @param {string|null} columns A1 span such as `L:L`
+ * @returns {number}
+ */
+function extentFor(extents, columns) {
+  if (!columns) return extents.rows;
+  const [startLabel, endLabel] = columns.split(':');
+  const start = columnToIndex(startLabel);
+  const end = columnToIndex(endLabel);
+  let reach = 0;
+  for (let index = start; index <= end; index += 1) reach = Math.max(reach, extents.columns.get(index) ?? 0);
+  return reach;
 }
 
 /**
@@ -84,9 +123,9 @@ async function auditSpreadsheet({ token, spreadsheetId, fetchImpl, includeLocal 
     }
   };
 
-  const dataRows = new Map();
+  const extentsByTab = new Map();
   values.forEach((entry, index) => {
-    dataRows.set(tabOf(entry, index), lastDataRow(entry.values));
+    extentsByTab.set(tabOf(entry, index), tabExtents(entry.values));
   });
 
   const groups = new Map();
@@ -101,7 +140,8 @@ async function auditSpreadsheet({ token, spreadsheetId, fetchImpl, includeLocal 
         for (const ref of parseRangeRefs(text)) {
           if (ref.sheet === null && !includeLocal) continue;
           const referenced = ref.sheet ?? tab;
-          const rows = dataRows.get(referenced);
+          const extents = extentsByTab.get(referenced);
+          const rows = extents === undefined ? undefined : extentFor(extents, ref.columns);
           const status = rows === undefined ? 'unknown-tab' : classifyReference(ref.endRow, rows);
           if (status === null) continue;
           const key = `${tab}\u0000${ref.text}\u0000${status}`;
@@ -131,4 +171,4 @@ async function auditSpreadsheet({ token, spreadsheetId, fetchImpl, includeLocal 
   return { tabs: titles, scanned, findings };
 }
 
-module.exports = { auditSpreadsheet, classifyReference, lastDataRow, tabRange };
+module.exports = { auditSpreadsheet, classifyReference, lastDataRow, tabRange, tabExtents, extentFor };

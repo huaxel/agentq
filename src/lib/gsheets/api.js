@@ -139,12 +139,20 @@ function cellAddress(range, row, column) {
  * @param {string} token
  * @returns {{ col: number|null, row: number|null }}
  */
+/** Sheets' last column is ZZZ. */
+const MAX_COLUMNS = 18278;
+
 function parseA1Endpoint(token) {
   const match = /^\$?([A-Za-z]+)?\$?([0-9]+)?$/.exec(token.trim());
   if (!match || (!match[1] && !match[2])) {
     throw new Error(`invalid A1 cell reference: ${token}`);
   }
+  // A bare word such as `Score1` parses as a column label otherwise, giving
+  // column 8 826 681 and a range that no longer resembles what was typed.
   const col = match[1] ? columnToIndex(match[1]) : null;
+  if (col !== null && (match[1].length > 3 || col >= MAX_COLUMNS)) {
+    throw new Error(`invalid A1 column in: ${token}`);
+  }
   const row = match[2] ? Number(match[2]) : null;
   if (row !== null && (!Number.isInteger(row) || row < 1)) {
     throw new Error(`invalid A1 row number in: ${token}`);

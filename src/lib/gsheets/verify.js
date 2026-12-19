@@ -28,18 +28,23 @@ function normalize(value) {
 }
 
 function expandCandidates(raw) {
-  // A single separator followed by exactly three digits is ambiguous: `1,234` is
-  // 1234 in one convention and 1.234 in another, so both readings are offered
-  // and equality with either is enough. Any other shape has one meaning
-  // (`98,8` is 98.8, `1,234.56` is 1234.56), so guessing a second one would only
-  // manufacture false matches.
+  // Exactly one shape is ambiguous: a comma followed by three digits, where
+  // `1,234` means 1234 in one convention and 1.234 in another. Both readings are
+  // offered and equality with either is enough.
+  //
+  // A dot is never treated as grouping, even before three digits: `1.234` is
+  // 1.234 here, and offering 1234 as an alternative made `--verify` (and the
+  // `--expect-file` guard, which shares this comparison) accept a cell that was
+  // a thousand times wrong. A false alarm is recoverable; a false pass overwrites
+  // good data.
   const parts = raw.split(/[.,]/);
   if (parts.length < 2) return [Number(raw)];
   const fraction = parts[parts.length - 1];
   const integerDigits = parts.slice(0, -1).join('');
   const decimal = Number(`${integerDigits}.${fraction}`);
-  const ambiguousGrouping = parts.length === 2 && fraction.length === 3 && integerDigits.length <= 3;
-  return ambiguousGrouping ? [decimal, Number(parts.join(''))] : [decimal];
+  const commaGrouping =
+    raw.includes(',') && !raw.includes('.') && parts.length === 2 && fraction.length === 3 && integerDigits.length <= 3;
+  return commaGrouping ? [decimal, Number(parts.join(''))] : [decimal];
 }
 
 /**
@@ -64,6 +69,16 @@ function numericCandidates(value) {
   // Drop a sign and keep it, so `-1,5` and `(1,5)` both come out negative.
   const sign = (negative ? -1 : 1) * (raw.startsWith('-') ? -1 : 1);
   raw = raw.replace(/^[+-]/, '');
+  // `1e9` is a number a sheet may display after typing it; rejecting the `e` made
+  // `--verify` report a correct write as a mismatch.
+  const exponent = /^(\d+(?:[.,]\d+)?)[eE]([+-]?\d+)$/.exec(raw);
+  if (exponent) {
+    // Let Number() do the parsing: computing `mantissa * 10 ** exp` by hand
+    // underflows, so `10 ** -324` is 0 and a representable denormal collapsed to
+    // zero — which made `5e-324` compare equal to a cell holding 0.
+    const value = Number(raw.replace(',', '.'));
+    return Number.isFinite(value) ? [value * sign * (percent ? 0.01 : 1)] : [];
+  }
   if (!/^[0-9.,]+$/.test(raw)) return [];
   const candidates = expandCandidates(raw)
     .map((number) => number * sign)
@@ -83,15 +98,32 @@ function numericCandidates(value) {
  * @returns {boolean}
  */
 function cellMatches(expected, formula, value) {
-  if (normalize(expected) === '') return normalize(formula) === '' && normalize(value) === '';
+  // An expected blank must read back as truly empty; a cell holding only spaces
+  // is not the blank the caller expected. Only a genuinely empty expectation
+  // gets this rule: a whitespace payload (`" "`) is a value of its own and must
+  // still verify against the cell that holds it.
+  if (text(expected) === '') return text(formula) === '' && text(value) === '';
   if (normalize(formula) === normalize(expected)) return true;
   if (normalize(value) === normalize(expected)) return true;
+  // Sheets renders a boolean as a JSON `true`/`false` under UNFORMATTED_VALUE.
+  const boolean = /^(true|false)$/i.exec(normalize(expected));
+  if (boolean && typeof value === 'boolean') return String(value) === boolean[1].toLowerCase();
   const written = numericCandidates(expected);
   if (written.length === 0) return false;
   const read = numericCandidates(value);
+  // Four ULPs, not a fixed relative epsilon. A "1e-12" tolerance sounds tight but
+  // is ~4500 float64 epsilons, so at epoch-millisecond scale (1.7e12) it allowed
+  // a whole unit of drift and an off-by-one integer compared as equal. Only
+  // representable round-trip noise should pass here.
   for (const a of written) {
     for (const b of read) {
-      if (Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b))) return true;
+      if (a === b) return true;
+      // Distinct integers are never "close": an ulp allowance scales, so at 1e15
+      // it would absorb a whole unit between two exactly representable integers
+      // (16-digit ids, nanosecond stamps). Only non-integers may be near-equal.
+      if (Number.isInteger(a) && Number.isInteger(b)) continue;
+      const scale = Math.max(Math.abs(a), Math.abs(b));
+      if (scale > 0 && Math.abs(a - b) <= 4 * Number.EPSILON * scale) return true;
     }
   }
   return false;

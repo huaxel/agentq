@@ -20,7 +20,8 @@
  * `--user` sets USER_ENTERED, which is what makes a leading `=` a formula
  * rather than text. When AGENTQ_BENCHMARK_SHEET_ID is set, `<id|url>` may be
  * omitted (or passed as `-`). Credentials come from the environment or
- * `<home>/data/gsheets-oauth.json`; nothing is written outside the agentq home.
+ * `<home>/data/gsheets-oauth.json`; nothing is written outside the agentq home
+ * unless `--token-file` / `--oauth-file` name another path.
  */
 
 const { spawn } = require('node:child_process');
@@ -75,6 +76,10 @@ Options:
   --client-id ID     OAuth client ID for login (default: GOOGLE_CLIENT_ID)
   --client-secret S  OAuth client secret for login (default: GOOGLE_CLIENT_SECRET)
 
+Exit codes:
+  0 success   1 refused or failed, nothing written   2 usage
+  3 the write landed but a cell did not read back as written
+
 Defaults:
   AGENTQ_BENCHMARK_SHEET_ID supplies [id|url] when omitted or passed as "-".
 
@@ -85,6 +90,15 @@ Credentials, in precedence order:
 
 /** A usage problem: reported without a stack, exit code 2. */
 class UsageError extends Error {}
+
+/**
+ * A write that landed but did not read back: exit code 3.
+ *
+ * Distinct from 1, which means nothing was written (a refused guard, a rejected
+ * payload, a credential problem). Conflating them lets a wrapper that retries on
+ * 1 write twice.
+ */
+class VerificationError extends Error {}
 
 /**
  * Accept a full spreadsheet URL or a bare id.
@@ -177,7 +191,7 @@ function readPayload({ flags, options }, context = {}) {
  */
 function resolveSheetAndRest(command, args, env) {
   const defaultSheet = typeof env?.AGENTQ_BENCHMARK_SHEET_ID === 'string' ? env.AGENTQ_BENCHMARK_SHEET_ID.trim() : '';
-  const omittedArity = { tabs: 0, get: 1, put: 1, append: 1, clear: 1, copy: 2 };
+  const omittedArity = { tabs: 0, get: 1, put: 1, append: 1, clear: 1, copy: 2, audit: 0 };
 
   if (args[0] === '-') {
     if (!defaultSheet) throw new UsageError('placeholder "-" requires AGENTQ_BENCHMARK_SHEET_ID');
@@ -285,7 +299,7 @@ function mismatchDetails(report) {
  * @returns {Error}
  */
 function mismatchError(report, range) {
-  return new Error(
+  return new VerificationError(
     `${report.mismatches.length} of ${report.checked} cell(s) did not read back as written at ${range}:\n${mismatchDetails(report)}`,
   );
 }
@@ -327,6 +341,27 @@ function clampToRange(rows, range) {
 }
 
 /**
+ * Run a post-write check whose write has already been applied.
+ *
+ * Everything that goes wrong here — a disagreeing cell, a 429 on the read-back, a
+ * credential that expired between the write and the read — means the same thing:
+ * the sheet was changed and we cannot confirm the result. Reporting 1 would let a
+ * retry-on-1 wrapper write a second time, which for `append` duplicates rows.
+ *
+ * @template T
+ * @param {() => Promise<T>} check
+ * @returns {Promise<T>}
+ */
+async function afterWrite(check) {
+  try {
+    return await check();
+  } catch (error) {
+    if (error instanceof VerificationError) throw error;
+    throw new VerificationError(`${error.message} (the write had already landed)`);
+  }
+}
+
+/**
  * Run one command, returning what to print on stdout.
  *
  * @param {string[]} argv
@@ -355,6 +390,9 @@ async function run(argv, context = {}) {
   }
 
   if (command === 'login') {
+    if (flags.has('dry-run')) {
+      throw new UsageError('--dry-run is not valid with login: it would open the OAuth flow and save a credential');
+    }
     const clientId = (options.clientId ?? env.GOOGLE_CLIENT_ID ?? '').trim();
     const clientSecret = (options.clientSecret ?? env.GOOGLE_CLIENT_SECRET ?? '').trim();
     if (!clientId || !clientSecret) {
@@ -545,13 +583,15 @@ async function run(argv, context = {}) {
       fetchImpl: context.fetchImpl,
     });
     if (!desired) return `copied ${rest[0]} -> ${rest[1]} (${pasteType})\n`;
-    const report = await verifyWrite({
-      token,
-      spreadsheetId,
-      range: rest[1],
-      rows: desired,
-      fetchImpl: context.fetchImpl,
-    });
+    const report = await afterWrite(() =>
+      verifyWrite({
+        token,
+        spreadsheetId,
+        range: rest[1],
+        rows: desired,
+        fetchImpl: context.fetchImpl,
+      }),
+    );
     if (report.mismatches.length > 0) throw mismatchError(report, rest[1]);
     return `copied ${rest[0]} -> ${rest[1]} (${pasteType}); read back ${report.checked} cell(s), all match\n`;
   }
@@ -591,18 +631,22 @@ async function run(argv, context = {}) {
     // marker range would verify the wrong cells, so an absent report is refused
     // rather than guessed at.
     if (command === 'append' && result?.updates?.updatedRange === undefined) {
-      throw new Error(
+      // The append has already landed, so this is exit 3, not 1: a wrapper that
+      // retries on 1 would append the same rows twice.
+      throw new VerificationError(
         `the API did not report where the append landed, so ${rest[0]} cannot be verified; check it with \`gsheet get\``,
       );
     }
     const written = command === 'put' ? rest[0] : updated;
-    const report = await verifyWrite({
-      token,
-      spreadsheetId,
-      range: written,
-      rows,
-      fetchImpl: context.fetchImpl,
-    });
+    const report = await afterWrite(() =>
+      verifyWrite({
+        token,
+        spreadsheetId,
+        range: written,
+        rows,
+        fetchImpl: context.fetchImpl,
+      }),
+    );
     if (report.mismatches.length > 0) throw mismatchError(report, written);
     return `${command === 'put' ? 'wrote' : 'appended'} ${rows.length} row(s), ${cells} cell(s) at ${updated}; read back ${report.checked} cell(s), all match\n`;
   }
@@ -624,9 +668,9 @@ if (require.main === module) {
     },
     (error) => {
       process.stderr.write(`gsheet: ${error.message}\n`);
-      process.exit(error instanceof UsageError ? 2 : 1);
+      process.exit(error instanceof UsageError ? 2 : error instanceof VerificationError ? 3 : 1);
     },
   );
 }
 
-module.exports = { run, parseArgs, spreadsheetIdFrom, resolveSheetAndRest, UsageError };
+module.exports = { run, parseArgs, spreadsheetIdFrom, resolveSheetAndRest, UsageError, VerificationError };

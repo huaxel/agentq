@@ -17,7 +17,9 @@
 
 // A sheet qualifier is `Name!` or `'Quoted Name'!`; the reference is one or two
 // endpoints, each with an optional column and an optional row.
-const SHEET_REF = /(?:('(?:[^']|'')*'|[A-Za-z_][\w.]*)!)?\$?([A-Za-z]{0,3})\$?(\d{1,7}):\$?([A-Za-z]{0,3})\$?(\d{1,7})/g;
+// The qualifier allows a leading digit because fiscal tabs are named `2Q26`.
+// It always ends in `!`, so this cannot swallow a plain number.
+const SHEET_REF = /(?:('(?:[^']|'')*'|[\w.]+)!)?\$?([A-Za-z]{0,3})\$?(\d{1,7}):\$?([A-Za-z]{0,3})\$?(\d{1,7})/g;
 
 /**
  * The ranges a formula reads, with both ends resolved.

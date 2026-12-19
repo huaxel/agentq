@@ -23,7 +23,7 @@ const auth = require('../src/lib/gsheets/auth.js');
 const api = require('../src/lib/gsheets/api.js');
 const verify = require('../src/lib/gsheets/verify.js');
 const formulas = require('../src/lib/gsheets/formulas.js');
-const { run, parseArgs, spreadsheetIdFrom, UsageError } = require('../bin/gsheet.js');
+const { run, parseArgs, spreadsheetIdFrom, UsageError, VerificationError } = require('../bin/gsheet.js');
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gsheet-'));
 
@@ -569,6 +569,8 @@ test('AGENTQ_BENCHMARK_SHEET_ID supplies the spreadsheet id when omitted or pass
   assert.match(calls[0].url, /\/DEFAULT_SHEET_ID\/values\/Score!A1$/);
   assert.match(await run(['tabs'], { env, fetchImpl: impl }), /0\tScore\t1/);
   assert.match(await run(['batch-get', '-', 'Score!A1'], { env, fetchImpl: impl }), /# Score!A1\nok/);
+  assert.match(await run(['audit'], { env, fetchImpl: impl }), /no brittle lookups across 1 tab\(s\)/);
+  assert.match(calls.at(-1).url, /\/DEFAULT_SHEET_ID\/values:batchGet/);
 });
 
 test('gsheet tabs prints index, title and sheetId', async () => {
@@ -917,13 +919,13 @@ test('the real CLI process writes and verifies against a local stand-in for the 
     });
     assert.ok(requests.slice(1).every((entry) => entry.method === 'GET'));
 
-    // The token cache follows AGENTQ_HOME, not the checkout, and stays private.
-    const cache = path.join(dir, 'data', 'gsheets-token.json');
-    assert.equal(fs.statSync(cache).mode & 0o777, 0o600);
+    // A caller-supplied access token has no expiry worth caching, so nothing is
+    // written: a secret on disk that can never be reused is only a liability.
+    assert.equal(fs.existsSync(path.join(dir, 'data', 'gsheets-token.json')), false);
 
     mismatch = true;
     const bad = await put();
-    assert.equal(bad.status, 1, 'a failed read-back must exit 1, not 0');
+    assert.equal(bad.status, 3, 'a write that landed but did not read back is exit 3, not 1');
     assert.match(bad.stderr, /1 of 4 cell\(s\) did not read back as written at Sheet1!A1:B2/);
     assert.match(bad.stderr, /Sheet1!B1: expected "b", found "WRONG"/);
     assert.equal(bad.stdout, '', 'a failed verification must not print a success line');
@@ -1027,7 +1029,13 @@ test('append --verify refuses when the API does not say where the rows landed', 
       env: { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' },
       fetchImpl: impl,
     }),
-    /did not report where the append landed/,
+    (error) => {
+      // The append already landed, so this is exit 3 and not 1: a retry-on-1
+      // wrapper would otherwise append the same rows twice.
+      assert.equal(error instanceof VerificationError, true);
+      assert.match(error.message, /did not report where the append landed/);
+      return true;
+    },
   );
   // Refused after the single write: no read-back was attempted.
   assert.equal(calls.length, 1);
@@ -1174,7 +1182,7 @@ test('the real CLI process exits 1 for audit findings and 0 when clean', async (
       res.end(JSON.stringify({ sheets: [{ properties: { title: 'Rate', sheetId: 1 } }] }));
       return;
     }
-    const formula = brittle ? '=SUM($Z$2:$Z$2)' : '=SUM($Z$2:$Z$50)';
+    const formula = brittle ? '=SUM($A$2:$A$2)' : '=SUM($A$2:$A$50)';
     if (req.url.includes('valueRenderOption=FORMULA')) {
       res.end(JSON.stringify({ valueRanges: [{ range: 'Rate!A1:A2', values: [[formula], ['x']] }] }));
       return;
@@ -1205,7 +1213,7 @@ test('the real CLI process exits 1 for audit findings and 0 when clean', async (
     const found = await audit();
     assert.equal(found.status, 1, 'findings must exit 1, not crash and not succeed');
     assert.match(found.stdout, /^status\ttab\treference\treads\trows\tcells/m);
-    assert.match(found.stdout, /no-headroom\tRate\t\$Z\$2:\$Z\$2\tRate\t2\tA1/);
+    assert.match(found.stdout, /no-headroom\tRate\t\$A\$2:\$A\$2\tRate\t2\tA1/);
 
     brittle = false;
     const clean = await audit();
@@ -1214,4 +1222,170 @@ test('the real CLI process exits 1 for audit findings and 0 when clean', async (
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+// The review of this comparison found five inputs where a cell that was wrong by
+// orders of magnitude compared as matching. A false pass here overwrites good
+// data, so each one is pinned.
+test('comparison refuses the values that used to match by accident', () => {
+  const match = (expected, actual) => verify.cellMatches(expected, '', actual);
+  // A dot is a decimal point, never a thousands separator.
+  assert.equal(match('1.234', '1234'), false);
+  assert.equal(match('0.001', '1'), false);
+  assert.equal(match('12.345', '12345'), false);
+  // Relative tolerance only: no absolute floor, so a tiny number is not zero and
+  // a large one is not allowed to drift by a whole unit.
+  assert.equal(match('0.0000000001', '0'), false);
+  assert.equal(match('0.0000000005', '0'), false);
+  assert.equal(match('1234567890', '1234567891'), false);
+  assert.equal(match('100', '100.0000001'), false);
+  // Epoch milliseconds and 64-bit ids: a fixed relative epsilon still let a whole
+  // unit of drift through at this magnitude, so the allowance is a few ULPs.
+  assert.equal(match('1700000000000', '1700000000001'), false);
+  assert.equal(match('10000000000', '10000000000.005'), false);
+  // ...while genuine representable noise still compares equal.
+  assert.equal(match('0.3', '0.30000000000000004'), true);
+  // Still tolerant of what a locale legitimately does.
+  assert.equal(match('0.7084', '0.7084'), true);
+  assert.equal(match('$0,7084', '0.7084'), true);
+  assert.equal(match('8 0000', '80000'), true);
+  assert.equal(match('98,8%', '0.988'), true);
+  assert.equal(match('1,234', '1234'), true);
+  assert.equal(match('1,234', '1.234'), true);
+});
+
+test('an expected blank does not match a cell holding a space, and booleans match', () => {
+  assert.equal(verify.cellMatches('', '', ''), true);
+  assert.equal(verify.cellMatches('', '', ' '), false);
+  assert.equal(verify.cellMatches('', '=A1', 'x'), false);
+  // A whitespace payload is a value of its own, not an expectation of blank.
+  assert.equal(verify.cellMatches(' ', ' ', ' '), true);
+  assert.equal(verify.cellMatches('\t', '\t', '\t'), true);
+  // Sheets renders a boolean as JSON true/false under UNFORMATTED_VALUE.
+  assert.equal(verify.cellMatches('TRUE', '', true), true);
+  assert.equal(verify.cellMatches('FALSE', '', false), true);
+  assert.equal(verify.cellMatches('TRUE', '', false), false);
+});
+
+test('audit judges headroom in the column the range reads, not the whole tab', async () => {
+  const dir = tempDir();
+  // `Rate` has a long notes column A and a short data column B. A range over B
+  // stops at row 10, which is all of B: no headroom, but not dropping anything.
+  const { impl } = fakeFetch((url) => {
+    if (url.includes('fields=properties.title')) {
+      return { body: JSON.stringify({ sheets: [{ properties: { title: 'Rate', sheetId: 1 } }] }) };
+    }
+    if (url.includes('valueRenderOption=FORMULA')) {
+      return {
+        body: JSON.stringify({ valueRanges: [{ range: 'Rate!A1:B100', values: [['=SUM($B$2:$B$10)']] }] }),
+      };
+    }
+    const rows = Array.from({ length: 100 }, (_, index) => [String(index), index < 10 ? 'x' : '']);
+    return { body: JSON.stringify({ valueRanges: [{ range: 'Rate!A1:B100', values: rows }] }) };
+  });
+
+  const report = await run(['audit', 'SID', '--all', '--json'], {
+    env: { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' },
+    fetchImpl: impl,
+  });
+  const parsed = JSON.parse(report.output);
+  // B ends at row 10, so the range has no headroom there but does not drop rows
+  // either: reporting `drops-rows` would be a false alarm from column A's length.
+  assert.equal(parsed.findings.length, 1, JSON.stringify(parsed.findings));
+  assert.equal(parsed.findings[0].status, 'no-headroom');
+  assert.equal(parsed.findings[0].referencedRows, 10);
+});
+
+test('a tab named with a leading digit still parses', () => {
+  assert.deepEqual(formulas.parseRangeRefs('=SUM(2Q26!A1:B2)').map((ref) => ref.sheet), ['2Q26']);
+});
+
+test('a bare word is refused as an A1 range instead of becoming an absurd column', async () => {
+  assert.throws(() => api.parseA1Range('SUMMARY'), /invalid A1 column/);
+  const dir = tempDir();
+  const payload = path.join(dir, 'rows.tsv');
+  fs.writeFileSync(payload, 'a\tb\n');
+  await assert.rejects(
+    run(['put', 'SID', 'Score1', '--file', payload], {
+      env: { AGENTQ_HOME: dir },
+      fetchImpl: async () => {
+        throw new Error('fetch must not run for a bad range');
+      },
+    }),
+    (error) => error instanceof UsageError && /invalid A1 column/.test(error.message),
+  );
+});
+
+test('login --dry-run refuses instead of starting the OAuth flow', async () => {
+  const dir = tempDir();
+  await assert.rejects(
+    run(['login', '--dry-run', '--client-id', 'c', '--client-secret', 's'], { env: { AGENTQ_HOME: dir } }),
+    (error) => error instanceof UsageError && /--dry-run is not valid with login/.test(error.message),
+  );
+});
+
+test('a caller-supplied access token is never written to the token cache', async () => {
+  const dir = tempDir();
+  const tokenFile = path.join(dir, 'token.json');
+  const token = await auth.getAccessToken({
+    env: { GOOGLE_ACCESS_TOKEN: 'short-lived' },
+    fetchImpl: async () => {
+      throw new Error('no exchange should happen');
+    },
+    tokenFile,
+  });
+  assert.equal(token, 'short-lived');
+  assert.equal(fs.existsSync(tokenFile), false);
+});
+
+test('a read-back that fails after the write reports 3, not 1', async () => {
+  const dir = tempDir();
+  const payload = path.join(dir, 'rows.tsv');
+  fs.writeFileSync(payload, 'a\tb\n');
+  const env = { AGENTQ_HOME: dir, GOOGLE_ACCESS_TOKEN: 'T' };
+
+  // The write succeeds, then the read-back 429s. A retry-on-1 wrapper would
+  // append the same rows twice, so this must not report 1.
+  const rateLimitedReads = fakeFetch((url) => {
+    if (url.includes('valueRenderOption')) return { status: 429, body: JSON.stringify({ error: { message: 'Quota exceeded' } }) };
+    return { body: JSON.stringify({ updates: { updatedRange: 'Sheet1!A9:B9', updatedCells: 2 } }) };
+  });
+  for (const command of ['put', 'append']) {
+    await assert.rejects(
+      run([command, 'SID', 'Sheet1!A1:B1', '--file', payload, '--verify'], { env, fetchImpl: rateLimitedReads.impl }),
+      (error) => {
+        assert.equal(error instanceof VerificationError, true, `${command} must exit 3`);
+        assert.match(error.message, /Quota exceeded.*write had already landed/s);
+        return true;
+      },
+    );
+  }
+
+  // The copy *source* read happens before the paste, so a failure there is exit 1.
+  const failingSource = fakeFetch((url) => {
+    if (url.includes('fields=properties.title')) {
+      return { body: JSON.stringify({ sheets: [{ properties: { title: 'Inputs', sheetId: 5 } }] }) };
+    }
+    if (url.includes('/values/')) return { status: 500, body: JSON.stringify({ error: { message: 'backend error' } }) };
+    return { body: JSON.stringify({ replies: [{}] }) };
+  });
+  await assert.rejects(
+    run(['copy', 'SID', 'Inputs!A31', 'Inputs!A32', '--verify'], { env, fetchImpl: failingSource.impl }),
+    (error) => {
+      assert.equal(error instanceof VerificationError, false, 'nothing was written yet, so this is exit 1');
+      assert.match(error.message, /backend error/);
+      return true;
+    },
+  );
+});
+
+test('integers compare exactly at any magnitude, and exponent notation parses', () => {
+  const match = (expected, actual) => verify.cellMatches(expected, '', actual);
+  assert.equal(match('1700000000000000', '1700000000000001'), false);
+  assert.equal(match('9007199254740992', '9007199254740994'), false);
+  assert.equal(match('1e9', '1000000000'), true);
+  assert.equal(match('1.5E3', '1500'), true);
+  // Parsed with Number(), so a representable denormal does not collapse to zero.
+  assert.deepEqual(verify.numericCandidates('5e-324'), [5e-324]);
+  assert.equal(match('5e-324', '0'), false);
 });

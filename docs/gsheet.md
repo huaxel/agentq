@@ -21,12 +21,27 @@ npm run gsheet -- put       <id|url> 'Agent Analysis!A1' --file rows.tsv --user
 npm run gsheet -- append    <id|url> 'Sheet1!A1:L1'             # TSV from stdin
 npm run gsheet -- copy      <id|url> 'Inputs!A31:L31' 'Inputs!A32:L32' --paste formula
 npm run gsheet -- clear     <id|url> 'Inputs!A32:L32' --dry-run
+npm run gsheet -- audit     <id|url> [--all] [--json]        # find brittle lookup ranges
 ```
 
 `<id|url>` accepts either the bare spreadsheet id or the full
 `docs.google.com/spreadsheets/d/…` URL. When `AGENTQ_BENCHMARK_SHEET_ID` is
 exported, `<id|url>` can be omitted on fixed-arity commands (`tabs`, `get`,
-`put`, `append`, `clear`, `copy`) or passed as `-` (including on `batch-get`).
+`put`, `append`, `clear`, `copy`, `audit`) or passed as `-` (including on `batch-get`).
+
+## Exit codes
+
+| code | meaning |
+| --- | --- |
+| 0 | the command did what it said |
+| 1 | refused or failed, and **nothing was written** — a bad payload, a rejected range, a `--expect-file` guard that did not match, a credential problem, or findings from `audit` |
+| 2 | usage: the command or its arguments are wrong, reported without a stack |
+| 3 | the write **did land**, but the result could not be confirmed: a cell disagreed (`--verify`), a read-back failed (429/5xx), or an `append` landed and the API did not report where |
+
+The 1-versus-3 split exists so a retry-on-failure wrapper cannot double-write:
+retrying after 1 is safe, retrying after 3 re-issues a write that already
+happened. `audit` prints its findings and exits 1; `--json` keeps the payload
+machine-readable.
 
 ## Credentials
 
@@ -51,7 +66,8 @@ captures the callback, and saves the refresh token at
 `<home>/data/gsheets-oauth.json` (`0600`).
 
 A minted access token is cached at `<home>/data/gsheets-token.json` with `0600`,
-and `--no-cache` ignores it. Both files live under `AGENTQ_HOME`, never the
+and `--no-cache` ignores it. Both files live under `AGENTQ_HOME` unless you
+point them elsewhere with `--token-file` / `--oauth-file`, and never in the
 checkout, so a fresh clone inherits no session. No command logs a token:
 `whoami` prints the credential's *kind*, and `describeCredential` is asserted in
 the tests to leak neither the client secret nor the refresh token.
@@ -77,7 +93,7 @@ A `put` that returns 200 means the request was accepted, not that the cells hold
 what you sent: `USER_ENTERED` re-parses every cell, a partial payload leaves the
 rest of the range untouched, and a range written to the wrong tab succeeds just
 as happily. `--verify` reads the written range back — as `FORMULA` and as
-`UNFORMATTED_VALUE` — and exits **1** naming each cell that disagrees. `copy --verify`
+`UNFORMATTED_VALUE` — and exits **3** naming each cell that disagrees. `copy --verify`
 applies the same check to a paste, comparing the destination with the source:
 
 ```bash
@@ -91,13 +107,32 @@ npm run gsheet -- put <id|url> 'Score!C7' --file wrong.tsv --user --verify
 A cell passes when it reads back as the formula that was sent, as the same text,
 or as the same **number** under either decimal convention — `0.7084`, `$0,7084`
 and `8 0000` are compared numerically, so a locale that re-renders your input is
-not reported as a failure. A single separator followed by exactly three digits
-(`1,234`) is treated as ambiguous and accepted under either reading.
+not reported as a failure. A **comma** followed by exactly three digits
+(`1,234`) is the one genuinely ambiguous shape and is accepted under either
+reading; a dot is always a decimal point, so `1.234` means 1.234 and never 1234.
 
-What it cannot do is prove the sheet *displays* what you meant: a value that only
-matches under a formatting convention this does not model, or a cell whose
-number format hides precision, may report a mismatch. A mismatch is worth
-reading, not dismissing — it is the only signal that separates "accepted" from
+Numbers are compared to within a few float64 ULPs, with no absolute floor: a
+value of 1e-10 is not zero, and an off-by-one integer is not equal at any
+magnitude — including epoch-millisecond timestamps (~1.7e12), where a fixed
+relative epsilon would quietly absorb a whole unit.
+`TRUE`/`FALSE` are compared as booleans, and an expected blank requires a truly
+empty cell — a cell holding only a space does not count as cleared.
+
+What it cannot do is prove the sheet *displays* what you meant:
+
+- A **date** written with `--user` may read back in another rendering and report
+  a mismatch. Compare dates with `RAW`, or accept the alarm.
+- Matching either rendering of the same cell is enough, and the two renderings
+  come from two requests. A writer that changes the cell between them could let a
+  stale read satisfy the check. Both reads land within milliseconds; a
+  cross-process edit inside that window is the residual risk.
+- A cell whose number format hides precision, or a value that only matches under
+  a convention this does not model, may report a mismatch.
+- Integers are compared exactly, never "close": an off-by-one id or timestamp is
+  a mismatch at every magnitude. Non-integers may differ by a few float64 ULPs.
+
+A mismatch is worth reading, not dismissing — it is the only signal that
+separates "accepted" from
 "correct".
 
 ## Refusing to overwrite a changed cell (`--expect-file`)

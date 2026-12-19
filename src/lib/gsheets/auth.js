@@ -424,8 +424,11 @@ async function getAccessToken({
     );
   }
   const fresh = await exchange(cred, { fetchImpl, now });
-  if (cache && tokenFile) {
-    writeCache(tokenFile, { token: fresh.token, expiresAt: fresh.expiresAt ?? 0, source: fresh.source });
+  // An access token supplied by the caller carries no expiry we can trust, so a
+  // cache entry for it could never be read back (readCache rejects `expiresAt: 0`).
+  // Writing one would only copy a secret onto disk for nothing.
+  if (cache && tokenFile && Number.isFinite(fresh.expiresAt) && fresh.expiresAt > 0) {
+    writeCache(tokenFile, { token: fresh.token, expiresAt: fresh.expiresAt, source: fresh.source });
   }
   return fresh.token;
 }
