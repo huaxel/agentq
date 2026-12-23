@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "local.agentq",
+	"version": "0.1.0",
+	"title": "AgentQ",
+	"description": "Read-only view of AgentQ's queue, capacity, and subscription ROI inside Pi Roam.",
+	"icon": "monitoring"
+}

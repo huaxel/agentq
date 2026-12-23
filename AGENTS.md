@@ -13,6 +13,11 @@ opt in with `// @ts-check`, which today is `src/core/path-health.js`.
 `npm ci --omit=dev` installs the runtime dependencies; the Pi SDK, needed only
 by the opt-in CUA feedback executor, comes with a full `npm ci`.
 
+`roam-plugin/` is a second package with its own `package.json`, its own
+dependencies and a higher `engines.node` (`>=26.15.1`, Pi Roam's). Root
+`npm ci` does not install it, and it is not an npm workspace: it is a Pi Roam
+plugin source that happens to live in this checkout.
+
 ## Source of truth
 
 - Runtime paths: `src/lib/home.js`. The home is `$AGENTQ_HOME`, else
@@ -26,6 +31,12 @@ by the opt-in CUA feedback executor, comes with a full `npm ci`.
 - Checkout isolation: `test/no-repo-data-paths.test.js` fails when `src/` or
   `bin/` builds a path into the checkout's `data/` or `config/`
   (`config/defaults/` excepted), or when git tracks such a file.
+- The Pi Roam plugin's read contract: `test/roam-plugin-contract.test.js` builds
+  a home with AgentQ's own producers (queue schema, `buildEconomics`,
+  `underwaterAlerts`), runs `roam-plugin/lib/snapshot.ts` over it and asserts the
+  figures. Change the `tasks` schema or the `roi-output.json` export and that
+  test says which reader to update. The module it imports must stay free of
+  runtime imports beyond Node's builtins.
 
 Environment variables are listed in [`.env.example`](.env.example). No Node
 entry point reads a `.env` file: export them in the shell or pass the flag.
@@ -39,11 +50,14 @@ npm run lint                                                     # biome
 npm run typecheck                                                # tsc --noEmit + node --check
 node --test test/home.test.js test/no-repo-data-paths.test.js     # focused
 npm test                                                         # node --test, whole suite
+npm run test:roam-plugin                                         # plugin type check + both suites (skipped without its node_modules)
 just ci                                                          # full gate, isolated fixture home
 ```
 
 `just` recipes are thin aliases for `package.json` scripts; add new work as an
-npm script first.
+npm script first. `npm test` discovers `test/` and `gscripts/`; the plugin keeps
+its own commands (`npm run verify` in `roam-plugin/`) and
+[docs/pi-roam-plugin.md](docs/pi-roam-plugin.md) explains what its gate covers.
 
 ## Tests
 
