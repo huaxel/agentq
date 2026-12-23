@@ -2881,3 +2881,55 @@ echo "$2"
   assert.match(parallel.stderr, /quota refreshed in/);
   assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'ran');
 });
+
+test('AGENTQ_ROI_CONFIG names the setup an enqueue is attributed against', async () => {
+  // The documented order is option, then environment, then home. Attribution used
+  // to read the home setup only, so an enqueue in an env-named setup was charged
+  // to another setup's path (or to none at all).
+  const root = tmpdir();
+  const repo = makeRepo(root);
+  const dbPath = path.join(root, 'jobs.sqlite');
+  const envConfig = path.join(root, 'env-roi.config.json');
+  fs.writeFileSync(envConfig, JSON.stringify({
+    paths: [{ id: 'envpath', name: 'Env Wallet', type: 'Wallet', fee: 5, startDate: '20260101' }],
+    providerPathMap: { vendor: 'envpath' },
+  }));
+
+  const previous = process.env.AGENTQ_ROI_CONFIG;
+  process.env.AGENTQ_ROI_CONFIG = envConfig;
+  try {
+    const source = new SqliteSource(dbPath, {
+      issueRunner: (_command, args) => {
+        const number = Number(args[2]);
+        return JSON.stringify({ number, title: 't', body: 'b', url: `https://github.com/a/b/issues/${number}`, updatedAt: '2026-01-01T00:00:00Z' });
+      },
+    });
+    try {
+      const enqueued = await source.enqueue({ repo, issue: '1', model: 'vendor/model-x', trusted: true });
+      const task = source.status().find(job => job.id === enqueued.id);
+      assert.equal(task.provider, 'envpath', 'the env-named setup decides the quota path');
+
+      // The same answer through the real CLI process, not just the module.
+      const cliDb = path.join(root, 'cli.sqlite');
+      const cli = run(['--db', cliDb, 'enqueue', '--repo', repo, '--issue', '9', '--model', 'vendor/model-x', '--json'], {
+        AGENTQ_ROI_CONFIG: envConfig,
+      });
+      assert.equal(cli.exitCode, 0, cli.stderr);
+      assert.equal(jobs(cliDb)[0].provider, 'envpath', 'the CLI writes the env-named setup path');
+
+      // The override replaces the home setup: a model only the home attributes is
+      // left unattributed rather than charged to a path from another setup.
+      const naive = run(['--db', path.join(root, 'naive.sqlite'), 'enqueue', '--repo', repo, '--issue', '10', '--model', 'claude/claude-sonnet-5-5', '--json'], {
+        AGENTQ_ROI_CONFIG: envConfig,
+      });
+      assert.equal(naive.exitCode, 0, naive.stderr);
+      assert.equal(jobs(path.join(root, 'naive.sqlite'))[0].provider, null, 'nothing in the env setup funds this model');
+    } finally {
+      await source.stop();
+    }
+  } finally {
+    if (previous === undefined) delete process.env.AGENTQ_ROI_CONFIG;
+    else process.env.AGENTQ_ROI_CONFIG = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

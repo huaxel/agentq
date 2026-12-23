@@ -26,7 +26,7 @@ const {
   fetchTaskInput, readSpecFile, taskInputFromTask, taskSlug, validateTaskJob,
 } = require('../core/task-input.js');
 const { attributePath } = require('../lib/path-attribution.js');
-const { loadConfig } = require('../lib/model-picker.js');
+const { loadConfigFor } = require('../lib/model-picker.js');
 const { homeDataPath } = require('../lib/home.js');
 const { resolveAutoModel: resolveAutoModelFor, normalizeTier, storedTier } = require('../core/auto-model.js');
 const { loadPathHealth } = require('./path-health.js');
@@ -639,7 +639,7 @@ class SqliteSource {
     // --untrusted takes precedence (explicit opt-out), then --trusted.
     const trusted = !options.untrusted && !!options.trusted;
     const deps = parseDependencyIds(options.dependsOn).map((dep) => resolveTaskId(this.db, dep));
-    const config = loadConfig();
+    const config = loadConfigFor();
     // Validate the commit policy before any capture: a malformed
     // --commit-author must be refused without touching gh or the spec file.
     const executionPolicy = enqueueExecutionPolicy(options, enqueueKind(options));
@@ -957,7 +957,7 @@ class SqliteSource {
     const id = resolveTaskId(this.db, options.id);
     const model = options.model || null;
     // Re-attribute an explicit model change so rate-limit leases follow it.
-    const provider = model && model !== 'auto' ? attributePath(loadConfig(), model).pathId : null;
+    const provider = model && model !== 'auto' ? attributePath(loadConfigFor(), model).pathId : null;
     requeueTask(this.db, id, { model, provider });
     return { id, status: 'pending' };
   }
@@ -1318,7 +1318,7 @@ class OrchestratorSource {
     const base = options.base || currentBranch(repo);
     const trusted = !options.untrusted && options.trusted;
     const trustLevel = trusted ? 'trusted_agent' : 'agent';
-    const config = loadConfig();
+    const config = loadConfigFor();
     const provider = model === 'auto' ? null : attributePath(config, model).pathId;
 
     const task = await this.worker.enqueue({
