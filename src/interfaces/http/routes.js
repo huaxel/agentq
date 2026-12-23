@@ -634,7 +634,7 @@ async function handleCreateTask(req, res, db, options = {}) {
     // a reserved source (which would let a local worker claim an unapproved
     // task) can never be minted here. Nothing is captured and nothing is
     // inserted unless the whole request is valid.
-    const { task, capture } = validateEnqueueInput(body);
+    const { task, capture } = validateEnqueueInput(body, { subscriptions: options.config?.paths });
     if (capture) {
       if (activeIssueCaptures >= MAX_ISSUE_CAPTURES) {
         sendError(res, 'Issue input capture is busy; retry enqueueing later.', 503);

@@ -1992,6 +1992,9 @@ const REFUSED_CREATION_BODIES = [
   ['a numeric executor', { kind: 'prompt', prompt: 'x', executor: 7 }],
   ['a numeric model', { kind: 'prompt', prompt: 'x', model: 7 }],
   ['a numeric provider', { kind: 'prompt', prompt: 'x', provider: 7 }],
+  // The field is a quota path, not a vendor: a value no setup declares becomes a lease
+  // bucket nothing funds, so it is refused before the insert.
+  ['a provider that is not a configured quota path', { kind: 'prompt', prompt: 'x', provider: 'anthropic' }],
   ['a creatable status other than pending', { kind: 'prompt', prompt: 'x', status: 'running' }],
   ['a JSON object that is not a pinned snapshot', { kind: 'github_issue', issue_num: 7, prompt: '{"ticket":42}' }],
 ];
@@ -2148,7 +2151,10 @@ test('a supplied pinned snapshot for another issue is refused before any capture
 });
 
 test('ordinary metadata and task policy from an operator are preserved', async () => {
-  const { server, db, port, root } = await makeTestServer();
+  // `provider` is a quota path, so the fixture declares the one this task names.
+  const { server, db, port, root } = await makeTestServer({
+    config: { paths: [{ id: 'review-provider', name: 'Review', type: 'Wallet', fee: 0, startDate: '20260101' }] },
+  });
   try {
     const executor = path.join(root, 'executor.sh');
     const res = await fetchJSON('/api/tasks', {
@@ -2229,6 +2235,40 @@ test('the CLI empty-provider sentinel is accepted and stored as NULL', async () 
     const task = require('../src/queue/db.js').getTask(db, res.data.id);
     assert.equal(task.model, 'test-model');
     assert.equal(task.provider, null);
+  } finally { await closeServer({ server, db }); }
+});
+
+const QUOTA_PATHS = [
+  // An alias entry: the operator's id differs from the bucket it funds.
+  { id: 'gosingle', name: 'Orbit Go (single)', sourcePath: 'go', type: 'Wallet', fee: 10, startDate: '20260101' },
+  { id: 'claudemax', name: 'Atlas Max', type: 'Wallet', fee: 100, startDate: '20260101' },
+];
+
+test('an enqueue provider must name a configured quota path and is stored canonical', async () => {
+  const { server, db, port } = await makeTestServer({ config: { paths: QUOTA_PATHS } });
+  try {
+    const getTask = require('../src/queue/db.js').getTask;
+    // The funded bucket's own id: stored as written.
+    const direct = await fetchJSON('/api/tasks', {
+      port, method: 'POST', body: { kind: 'prompt', prompt: 'pinned', provider: 'claudemax' },
+    });
+    assert.equal(direct.status, 201, direct.body);
+    assert.equal(getTask(db, direct.data.id).provider, 'claudemax');
+
+    // An alias entry's id funds `go`: one bucket, so one spelling in the lease key.
+    const alias = await fetchJSON('/api/tasks', {
+      port, method: 'POST', body: { kind: 'prompt', prompt: 'alias', provider: 'gosingle' },
+    });
+    assert.equal(alias.status, 201, alias.body);
+    assert.equal(getTask(db, alias.data.id).provider, 'go');
+
+    // A vendor, a typo and another machine's bucket are all the same refusal.
+    const refused = await fetchJSON('/api/tasks', {
+      port, method: 'POST', body: { kind: 'prompt', prompt: 'vendor', provider: 'anthropic' },
+    });
+    assert.equal(refused.status, 400, refused.body);
+    assert.match(refused.body, /Invalid 'provider'/);
+    assert.match(refused.body, /not a quota path/);
   } finally { await closeServer({ server, db }); }
 });
 

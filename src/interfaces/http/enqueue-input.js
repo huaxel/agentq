@@ -28,6 +28,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { RESERVED_TASK_SOURCES, normalizeExecutionPolicy } = require('../../queue/db.js');
+const { canonicalQuotaPath } = require('../../lib/subscriptions.js');
 const { pinTaskInput } = require('../../core/task-input.js');
 const { TIER_FLOORS } = require('../../core/routing.js');
 
@@ -427,7 +428,15 @@ function captureRequest(repo, issueNum) {
  * @returns {{ task: Record<string, any>, capture: { repo: string, issue_num: number }|null }}
  * @throws {Error} with statusCode 400 on any unsupported field or shape
  */
-function validateEnqueueInput(body) {
+/**
+ * @param {Record<string, any>} body the parsed request body
+ * @param {{ subscriptions?: Array<Record<string, any>> }} [options]
+ *   `subscriptions` is the operator's `config.paths` (the server's loaded config). It is
+ *   consulted only when the body names a `provider`; without it no provider can be matched,
+ *   so a non-empty one is refused rather than trusted.
+ * @returns {{ task: Record<string, any>, capture: null | { repo: string, issue_num: number } }}
+ */
+function validateEnqueueInput(body, options = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw invalid('JSON body must be an object');
   }
@@ -490,13 +499,28 @@ function validateEnqueueInput(body) {
   }
 
   if (supplied(body, 'model')) task.model = token(body, 'model', MAX_NAME_CHARS);
-  // The CLI attributes an explicit model to a quota path; an unattributed
-  // model yields an empty pathId (see path-attribution.js). That empty string
-  // is the CLI's "no provider" sentinel, so it is accepted and stored as NULL —
-  // the value createTask persisted for it before.
+  // `provider` is the task's **quota path** — the bucket its rate-limit lease is
+  // keyed by — not the model's vendor. The CLI attributes a model to a path and
+  // stores that; here an operator may pin one, but the value must be a quota
+  // path this setup declares, and it is stored in its canonical spelling
+  // (`sourcePath ?? id`, src/lib/subscriptions.js). An empty string is the
+  // long-standing "no provider" sentinel and is stored as NULL. Anything else —
+  // a vendor name, a typo, a bucket from another machine's config — is refused:
+  // stored as written it would become a lease bucket nothing funds, and the
+  // queue would admit work against a subscription that does not exist.
   if (supplied(body, 'provider')) {
-    const provider = text(body, 'provider', MAX_NAME_CHARS).trim();
-    if (provider) task.provider = provider;
+    const requested = text(body, 'provider', MAX_NAME_CHARS).trim();
+    if (requested) {
+      const canonical = canonicalQuotaPath(options.subscriptions, requested);
+      if (canonical === null) {
+        throw fail(
+          'provider',
+          `'${requested}' is not a quota path in this setup's config/roi.config.json; ` +
+            'name a path this server declares, or omit provider to store the task unattributed',
+        );
+      }
+      task.provider = canonical;
+    }
   }
   // Operator selection is preserved: the HTTP API may still name the executor
   // a worker runs, exactly as the CLI does. Only its shape is checked here.

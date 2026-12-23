@@ -10,7 +10,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const { buildCatalog, loadRunnables } = require('../src/core/catalog.js');
-const { subscriptionStatus } = require('../src/lib/subscriptions.js');
+const { subscriptionStatus, canonicalQuotaPath } = require('../src/lib/subscriptions.js');
 const { modelKey } = require('../src/lib/model-key.js');
 
 const ROOT = path.join(__dirname, '..');
@@ -342,6 +342,21 @@ test('subscription status follows the roi.config paths that fund a quota path', 
   assert.deepEqual(subscriptionStatus(subscriptions, 'codex', now), { state: 'active', ids: ['codexprolite'], endDate: null });
   assert.deepEqual(subscriptionStatus(subscriptions, 'commandcode', now), { state: 'ended', ids: ['commandcode'], endDate: '20260821' });
   assert.equal(subscriptionStatus(subscriptions, 'later', now).state, 'not-started');
+
+  // One bucket, one spelling: an alias entry's id resolves to the path it funds.
+  const aliases = [
+    { id: 'gosingle', sourcePath: 'go' },
+    { id: 'go' },
+    { id: 'claudemax' },
+  ];
+  assert.equal(canonicalQuotaPath(aliases, 'gosingle'), 'go', "an alias entry's id names its funded path");
+  assert.equal(canonicalQuotaPath(aliases, 'go'), 'go');
+  assert.equal(canonicalQuotaPath(aliases, 'claudemax'), 'claudemax');
+  assert.equal(canonicalQuotaPath(aliases, 'anthropic'), null, 'a vendor is not a quota path');
+  assert.equal(canonicalQuotaPath(aliases, ''), null, 'the empty sentinel names nothing');
+  assert.equal(canonicalQuotaPath(aliases, null), null);
+  assert.equal(canonicalQuotaPath(undefined, 'go'), null, 'no setup matches nothing');
+  assert.equal(canonicalQuotaPath([{ sourcePath: 'go' }], 'go'), null, 'an entry without an id funds nothing');
   assert.equal(subscriptionStatus(subscriptions, 'today', now).state, 'active', 'start and end dates are inclusive');
   assert.deepEqual(subscriptionStatus(subscriptions, 'nowhere', now), { state: 'unconfigured', ids: [], endDate: null });
 
