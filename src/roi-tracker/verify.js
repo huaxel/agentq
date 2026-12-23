@@ -78,13 +78,16 @@ if (coverageFailures.length) {
 }
 
 const TOL = 1e-4;
-const SCORE_FIELDS = ['capTax', 'capHobby', 'valTax', 'valHobby', 'minCost', 'bestPath', 'tierTax'];
+const SCORE_FIELDS = ['capTax', 'capHobby', 'valTax', 'valHobby', 'minCost', 'bestPath', 'bestPathId', 'tierTax'];
+// Fields whose absence means the empty string rather than null (a model no path
+// covers has no label and no id).
+const EMPTY_WHEN_ABSENT = new Set(['bestPath', 'bestPathId']);
 const VALUES_FIELDS = ['mtok', 'cost', 'perf', 'aver'];
 
 function goldenRows(rows, fields) {
   return rows.map(row => Object.fromEntries([
     ['model', row.model],
-    ...fields.map(field => [field, row[field] ?? (field === 'bestPath' ? '' : null)]),
+    ...fields.map(field => [field, row[field] ?? (EMPTY_WHEN_ABSENT.has(field) ? '' : null)]),
   ]));
 }
 

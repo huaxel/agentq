@@ -43,11 +43,31 @@ test('classifier uses actual agent records before falling back to bestPath', () 
   };
   assert.equal(typeToClass('Metered'), 'metered');
   // Records win over bestPath.
-  assert.equal(classifyFromRecords(config, [{ agent: 'pi' }], '', { Local: 'local' }), 'metered');
-  // Falls back to bestPath label when no records.
-  assert.equal(classifyFromRecords(config, [], 'OpenRouter', { OpenRouter: 'openrouter' }), 'metered');
+  assert.equal(classifyFromRecords(config, [{ agent: 'pi' }], { bestPath: '' }, { Local: 'local' }), 'metered');
+  // Falls back to the recorded label when the row carries no id and no records speak.
+  assert.equal(classifyFromRecords(config, [], { bestPath: 'OpenRouter' }, { OpenRouter: 'openrouter' }), 'metered');
   // Unknown when nothing matches.
-  assert.equal(classifyFromRecords(config, [], '', {}), 'unknown');
+  assert.equal(classifyFromRecords(config, [], { bestPath: '' }, {}), 'unknown');
+});
+
+test('the recorded path id outranks any label, stale or renamed', () => {
+  // Two paths, and a label map that would send "Atlas Max" to the wrong one: the
+  // setup may rename a path (or reuse a name), so a name cannot identify it.
+  const config = {
+    paths: [
+      { id: 'claudemax', name: 'Atlas Max', type: 'Wallet' },
+      { id: 'openrouter', name: 'OpenRouter', type: 'Metered' },
+    ],
+    agentPathMap: {},
+  };
+  const staleMap = { 'Atlas Max': 'openrouter', ClaudeMax: 'openrouter' };
+
+  // With the id on the row, the stale map never runs.
+  assert.equal(classifyFromRecords(config, [], { bestPathId: 'claudemax', bestPath: 'Atlas Max' }, staleMap), 'sub');
+  // Without the id (an export written before it), the label still resolves.
+  assert.equal(classifyFromRecords(config, [], { bestPath: 'Atlas Max' }, { 'Atlas Max': 'claudemax' }), 'sub');
+  // A renamed path is the case the label can never win: the id is the only truth.
+  assert.equal(classifyFromRecords(config, [], { bestPathId: 'claudemax', bestPath: 'Something Else' }, { 'Something Else': 'openrouter' }), 'sub');
 });
 
 test('attributePath prefers model/provider clues before agent fallback', () => {

@@ -166,7 +166,8 @@ function run(configOverride) {
       tierHobby: r.tierHobby ?? null,
       mtok: r.costBlend,             // blended list $/Mtok from the xlsx
       minCost: r.minCost ?? null,    // your effective $/Mtok via cheapest path
-      bestPath: r.bestPath ?? '',
+      bestPath: r.bestPath ?? '',   // display label, for people
+      bestPathId: r.bestPathId ?? '', // quota path id, for joins
       speed: r.raw.speed ?? null,
       // "all my info" join: list price across sources + what you actually spent
       list: {
@@ -197,6 +198,7 @@ function run(configOverride) {
       mtok: null,
       minCost: null,
       bestPath: '',
+      bestPathId: '',
       speed: null,
       list: {
         xlsx: null,

@@ -130,6 +130,14 @@ Provider aliases are normalized by the session scanners before mapping. Unknown
 providers stay visible in warnings rather than silently being assigned to the
 cheapest path.
 
+A ranked model row carries the winning path twice, and the two are not
+interchangeable: `bestPath` is the path's configured `name` (what a person
+reads, and the setup's to change), while `bestPathId` is the funded quota path id
+that joins to `paths[].id`, the lease key and the registry. Readers use the id.
+Rebuilding an id from a label is what `export-csv.js` still does for exports
+written before `bestPathId` existed, through the legacy label map; nothing new
+should take that route, because a name is neither unique nor stable.
+
 ## Time windows and charges
 
 Usage bundles record their `since` date. New bundles also carry
