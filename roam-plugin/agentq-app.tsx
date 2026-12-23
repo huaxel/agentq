@@ -54,7 +54,7 @@ export function AgentQScreen(_props: AppProps) {
 										{row.tier}:{" "}
 										{row.choice !== null
 											? `${row.choice.id} via ${row.choice.pathName}${row.choice.headroomPct !== null ? ` (${t("capacityLeft", row.choice.headroomPct)})` : ""}${row.choice.effectiveCostPerMTok !== null ? ` · ${t("recommendationCost", row.choice.effectiveCostPerMTok)}` : ""}`
-											: `${t("recommendationNone", row.rejectedCount)}${row.topRejection ? ` - ${row.topRejection}` : ""}`}
+											: `${t("recommendationNone", row.rejectedCount)}${row.topRejection ? `, ${t("recommendationExample", row.topRejection)}` : ""}`}
 									</Text>
 								))
 							)}
@@ -124,7 +124,7 @@ export function AgentQScreen(_props: AppProps) {
 										snapshot.roi.paths.map((row) => (
 											<Text key={row.id} data-agentq-roi-path={row.id}>
 												{row.name}: {row.status}
-												{row.roi !== null ? ` (ROI ${row.roi})` : ""}
+												{row.roi !== null ? ` ${t("roiValue", row.roi)}` : ""}
 											</Text>
 										))
 									)}

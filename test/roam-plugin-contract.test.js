@@ -142,6 +142,20 @@ test('the plugin reads what AgentQ writes: queue counts, economics rows, alerts,
   }
 });
 
+test('a tier with no route names the check that failed, not one the model passed', async () => {
+  const { readSnapshot } = await import('../roam-plugin/lib/snapshot.ts');
+  const fixture = home();
+  try {
+    // The model clears the small floor and then fails on capacity, so routing records both, the cause last.
+    write(fixture.dir, 'data/quota.json', { generatedAt: new Date(fixture.now).toISOString(), paths: {} });
+    const small = readSnapshot({ root: ROOT, home: fixture.dir }).recommendations.find((row) => row.tier === 'small');
+    assert.equal(small?.choice, null);
+    assert.ok(small?.topRejection?.startsWith(`${RUNNABLE.id}: capacity unknown`), small?.topRejection ?? 'null');
+  } finally {
+    fs.rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
 test('a home that was never set up reads as one actionable line', async () => {
   const { readSnapshot } = await import('../roam-plugin/lib/snapshot.ts');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-roam-empty-'));

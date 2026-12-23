@@ -25,5 +25,8 @@
 - Cost per MTok keeps the CLI's precision (two decimals from $1, four below),
   so a fraction-of-a-cent path no longer reads `$0.00`; quota left is worded
   "% left" as the CLI words it.
+- A tier with no eligible route names one rejected model and the check it failed,
+  not the first check it passed.
+- ROI is shown with two decimals, as AgentQ's dashboard shows it.
 - The queue database path honours `AGENTQ_DB`, `AGENTQ_ORCHESTRATOR_DB` and
   `ORCHESTRATOR_DB` in the order the CLI does, ignoring blank values.

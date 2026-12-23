@@ -49,7 +49,7 @@ const FIRST_SNAPSHOT: AgentQSnapshotRow = {
 			choice: null,
 			eligibleCount: 0,
 			rejectedCount: 4,
-			topRejection: "below floor 45",
+			topRejection: "local/tiny-7b: below floor 45",
 		},
 	],
 	capacity: [
@@ -88,7 +88,7 @@ const FIRST_SNAPSHOT: AgentQSnapshotRow = {
 		alertCount: 1,
 		paths: [
 			{ id: "claude-max", name: "Claude Max", roi: 1.8, effMult: 0.6, status: "HEALTHY" },
-			{ id: "wallet", name: "Wallet", roi: 0.4, effMult: 2.5, status: "UNDERWATER" },
+			{ id: "wallet", name: "Wallet", roi: 0.09181015769571074, effMult: 2.5, status: "UNDERWATER" },
 		],
 		error: null,
 	},
@@ -196,7 +196,7 @@ describe("AgentQ app page, on stand-ins", () => {
 		);
 		assert.match(
 			document.querySelector('[data-agentq-recommendation-tier="big"]')?.textContent ?? "",
-			/no eligible route \(4 rejected\) - below floor 45/,
+			/no eligible route \(4 rejected\), e\.g\. local\/tiny-7b: below floor 45$/,
 		);
 		assert.match(document.querySelector('[data-agentq-queue-status="pending"]')?.textContent ?? "", /pending: 3/);
 		assert.match(
@@ -207,7 +207,10 @@ describe("AgentQ app page, on stand-ins", () => {
 		const unknown = document.querySelector('[data-agentq-capacity-path="codex"]')?.textContent ?? "";
 		assert.match(unknown, /^codex: unknown \(quota data stale\)$/);
 		assert.doesNotMatch(unknown, /% left/);
-		assert.match(document.querySelector('[data-agentq-roi-path="wallet"]')?.textContent ?? "", /UNDERWATER/);
+		assert.match(
+			document.querySelector('[data-agentq-roi-path="wallet"]')?.textContent ?? "",
+			/UNDERWATER \(ROI 0\.09\)$/,
+		);
 		assert.match(document.querySelector("[data-agentq-roi]")?.textContent ?? "", /total spend \$14\.50/);
 		assert.equal(document.querySelector("[data-agentq-errors]"), null);
 

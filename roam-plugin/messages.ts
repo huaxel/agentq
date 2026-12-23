@@ -21,6 +21,7 @@ export const messages = agentqPlugin.messages({
 		recommendationsTitle: "Recommended routes",
 		recommendationsEmpty: "No routing recommendations available.",
 		recommendationNone: (rejected: number) => `no eligible route (${rejected} rejected)`,
+		recommendationExample: (rejection: string) => `e.g. ${rejection}`,
 		recommendationCost: (cost: number) => `${dollars(cost)}/MTok`,
 		capacityTitle: "Capacity",
 		capacityEmpty: "No runnable paths reported.",
@@ -38,6 +39,8 @@ export const messages = agentqPlugin.messages({
 		roiGenerated: (at: string) => `generated ${at}`,
 		roiSpend: (value: number) => `total spend ${dollars(value)}`,
 		roiAlerts: (count: number) => `${count} underwater alert(s)`,
+		// Two decimals as AgentQ's dashboard shows it; a word (`sunk`, `n/a`) stands as it is.
+		roiValue: (value: number | string) => `(ROI ${typeof value === "number" ? value.toFixed(2) : value})`,
 		roiEmpty: "No subscription paths reported.",
 		errorsTitle: "Read errors",
 	},

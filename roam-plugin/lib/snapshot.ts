@@ -117,15 +117,23 @@ function normalizeChoice(entry: Record<string, unknown> | null | undefined): Rec
 	};
 }
 
+/** One rejected model and why: each model has its own reason, so the text names whose it is. */
+function rejectionText(rejected: { id?: unknown; reasons?: unknown }): string | null {
+	const reason = normalizeReasons(rejected.reasons).at(-1);
+	if (reason === undefined) return null;
+	return typeof rejected.id === "string" ? `${rejected.id}: ${reason}` : reason;
+}
+
 function readRecommendations(core: AgentqSnapshotModule, options: SnapshotOptions): RecommendationRow[] {
 	return RECOMMENDATION_TIERS.map((tier) => {
 		const result = core.recommend({ home: options.home, now: options.now, tier });
 		const choices = Array.isArray(result.choices) ? result.choices : [];
 		const rejected = Array.isArray(result.rejected) ? result.rejected : [];
 		const firstRejected = rejected[0];
+		// Routing appends the deciding reason after the checks the model passed, so the cause is the last one.
 		const topRejection =
 			firstRejected !== undefined && typeof firstRejected === "object" && firstRejected !== null
-				? (normalizeReasons(firstRejected.reasons)[0] ?? null)
+				? rejectionText(firstRejected)
 				: null;
 		return {
 			tier,
