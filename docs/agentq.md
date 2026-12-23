@@ -1382,7 +1382,7 @@ refused:
 | `issue_num` | positive integer | required once the kind resolves to `github_issue`; refused with any other explicit kind |
 | `base_branch` | git branch name | git's own ref rules, so non-ASCII and a trailing `_` are accepted: no leading `-` (an option in the runner's argv), no `@` or `@{...}` reflog shorthand, not `HEAD`, and no `..`, space, control character, `~^:?*[\`, or ref component that is empty, starts with `.`, or ends with `.`/`.lock` |
 | `prompt` | string | required for `prompt`, `feedback` and `spec`; a pinned snapshot must validate and match `issue_num` |
-| `model`, `provider` | short token | `provider: ""` is the CLI's unattributed sentinel and is stored as `NULL` |
+| `model`, `provider` | short token | `provider` is the task's **quota path** (the rate-limit lease key), not the model's vendor: a non-empty value must name a path in this setup's `config/roi.config.json` (an entry's `id` or the path it funds through `sourcePath`) and is stored in that canonical spelling; anything else is refused with `400`. `provider: ""` is the CLI's unattributed sentinel and is stored as `NULL` |
 | `executor` | path | stored as an absolute path; operator selection is preserved |
 | `routing_policy` | `{ "tier": "small"\|"medium"\|"big" }` or `null` | any other key is refused |
 | `callback_url` | absolute `http(s)` URL, at most 2048 characters | a host is required and credentials are refused, so no `file:`/`data:`/`javascript:` scheme can be stored. The runner POSTs a JSON summary of the run there once when the job finishes, with a 10 s timeout; a callback that fails is logged and does not fail the run |

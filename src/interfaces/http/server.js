@@ -237,7 +237,9 @@ function main(argv, control = {}) {
     }
   }, CLEANUP_INTERVAL_MS);
 
-  const server = makeServer(db, resolveAutoModel);
+  // `config` rides along for the request gates that must consult the operator's
+  // setup (an enqueue's `provider` is validated against `config.paths`).
+  const server = makeServer(db, resolveAutoModel, { config });
 
   let shuttingDown = false;
   const shutdown = signal => {

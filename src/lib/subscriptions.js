@@ -147,7 +147,32 @@ function activeSubscriptionNames(subscriptions, pathId, now = Date.now()) {
     .map((p) => (typeof p.name === 'string' && p.name.trim() ? p.name.trim() : p.id));
 }
 
+/**
+ * The canonical quota path a caller's value names, or null when it names none.
+ *
+ * An operator may point a task at a configuration entry by its `id` or at the
+ * bucket that entry funds (`quotaPathId`). Both spellings mean one bucket, so a
+ * caller's value is resolved to the funded path here rather than stored as
+ * written: `tasks.provider` is the rate-limit lease key, and two spellings of
+ * one bucket would be two lease buckets. A value that names no entry is not a
+ * quota path at all and is refused by the caller.
+ *
+ * @param {Array<Record<string, any>>|null|undefined} subscriptions roi.config.json `paths`
+ * @param {unknown} value what a caller asked for (a config entry id or a quota path id)
+ * @returns {string|null}
+ */
+function canonicalQuotaPath(subscriptions, value) {
+  if (typeof value !== 'string' || value === '') return null;
+  for (const entry of Array.isArray(subscriptions) ? subscriptions : []) {
+    if (!entry || typeof entry.id !== 'string') continue;
+    const funded = quotaPathId(entry);
+    if (funded !== null && (entry.id === value || funded === value)) return funded;
+  }
+  return null;
+}
+
 module.exports = {
+  canonicalQuotaPath,
   day8,
   quotaPathId,
   fundsQuotaPath,
