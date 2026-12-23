@@ -116,12 +116,18 @@ function buildScores(models, config, effMults) {
     if (entries.length) {
       const best = entries.reduce((a, b) => (b[1] < a[1] ? b : a));
       r.minCost = best[1];
-      // The label is the path's configured name, else its id: the spreadsheet's
-      // fixed labels are gone, so a path is named by the setup, not by code.
+      // Two fields for one fact, deliberately: `bestPath` is what a person reads
+      // (the path's configured name, which the setup owns and may repeat), and
+      // `bestPathId` is what a machine joins on (the funded quota path id, e.g.
+      // `claudemax` for "Atlas Max"). Readers must use the id and never rebuild it
+      // from the label: a name is neither unique nor stable, and a spreadsheet
+      // column that used to carry these labels is gone, so the label carries no
+      // identity of its own.
       r.bestPath = pathLabel(config.paths?.find(p => p.id === best[0])) || best[0];
+      r.bestPathId = best[0];
       r.pathCost = pathCost;
     } else {
-      r.minCost = null; r.bestPath = '';
+      r.minCost = null; r.bestPath = ''; r.bestPathId = '';
     }
   }
 

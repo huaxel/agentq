@@ -51,6 +51,7 @@ test('every path covering the model competes for bestPath/minCost', (t) => {
   const [row] = buildScores([baseModel], config, effMults);
 
   assert.equal(row.bestPath, 'Cline Pass', 'the cheaper path should win');
+  assert.equal(row.bestPathId, 'clinepass', 'the id travels beside the label, so no reader rebuilds it from the name');
   assert.ok(row.minCost < row.costBlend, 'minCost should reflect the cheaper effMult, not list price');
   assert.ok('clinepass' in row.pathCost && 'openrouter' in row.pathCost);
 });
@@ -63,6 +64,7 @@ test('a path that does not cover the model is not a candidate', (t) => {
   const [row] = buildScores([baseModel], cfg, effMults);
 
   assert.equal(row.bestPath, 'OpenRouter');
+  assert.equal(row.bestPathId, 'openrouter');
   assert.deepEqual(Object.keys(row.pathCost), ['openrouter']);
 });
 
@@ -74,6 +76,7 @@ test('a model no path covers has no minCost and an empty bestPath', (t) => {
 
   assert.equal(row.minCost, null);
   assert.equal(row.bestPath, '');
+  assert.equal(row.bestPathId, '');
   assert.equal(row.pathCost, undefined);
 });
 
@@ -109,4 +112,5 @@ test('a path with no config `name` falls back to its id', (t) => {
   const [row] = buildScores([baseModel], cfg, { mystery: 1 });
 
   assert.equal(row.bestPath, 'mystery');
+  assert.equal(row.bestPathId, 'mystery', 'a path without a name is labelled by its id, and the id is the same value');
 });

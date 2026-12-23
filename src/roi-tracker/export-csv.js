@@ -37,8 +37,18 @@ const { attributePath } = require('../lib/path-attribution.js');
 const { agentqHome, homeDataPath, homeLoad, loadRoiConfig } = require('../lib/home.js');
 
 
-// bestPath in roi-output.json is a display label (e.g. "ClaudeMax"), not the
-// path id ("claudemax"). These are the labels emitted by score.js.
+// `bestPath` in roi-output.json is a display label ("Atlas Max"), not the path
+// id ("claudemax"). Rows written since `bestPathId` was added carry the id too,
+// and the id is what this module uses: a name is the setup's to change and may
+// repeat across paths, so it cannot identify one.
+//
+// The two maps below are legacy-only. They exist to read an export written
+// before `bestPathId`, where the only thing on the row was the label, and they
+// are the reason the label could never be trusted: `SCORE_LABEL_TO_ID` spells
+// the labels score.js emitted while the paths were a fixed spreadsheet column,
+// and the capitalised-id guess in `labelToId` is what is left of that column
+// once the setup named its own paths. Delete an entry only when no export that
+// old can still be read.
 const SCORE_LABEL_TO_ID = {
   Local: 'local', Go: 'go', Codex: 'codex',
   ClaudeMax: 'claudemax', OpenRouter: 'openrouter',
@@ -52,6 +62,24 @@ function labelToId(config) {
     if (!map[short]) map[short] = p.id;
   }
   return map;
+}
+
+/**
+ * The quota path id behind one exported model row.
+ *
+ * The recorded id wins. A row written before `bestPathId` existed falls back to
+ * the label: first through the setup's current names, then through the legacy
+ * label map, and finally a bare label, which is what an older setup's id and
+ * its label happened to be.
+ *
+ * @param {{ bestPathId?: string, bestPath?: string }} row an `out.models` entry
+ * @param {Record<string, string>} labelMap legacy label to id
+ * @returns {string}
+ */
+function bestPathIdOf(row = {}, labelMap = {}) {
+  if (typeof row.bestPathId === 'string' && row.bestPathId) return row.bestPathId;
+  const label = row.bestPath ?? '';
+  return labelMap[label] || label || '';
 }
 
 function pathType(config, pathId) {
@@ -91,7 +119,13 @@ function summarizeAttribution(config, records, fallbackModel, fallbackPath = '')
   return { pathId: 'mixed', pathName: 'Mixed', source: 'mixed', breakdown };
 }
 
-function classifyFromRecords(config, records, bestPath, labelMap) {
+/**
+ * @param {Record<string, any>} config
+ * @param {Array<Record<string, any>>} records
+ * @param {{ bestPathId?: string, bestPath?: string }} row the model row being classified
+ * @param {Record<string, string>} labelMap legacy label to id, for rows without an id
+ */
+function classifyFromRecords(config, records, row, labelMap) {
   if (records && records.length) {
     const types = new Set();
     for (const r of records) {
@@ -104,8 +138,7 @@ function classifyFromRecords(config, records, bestPath, labelMap) {
     if (types.has('Wallet')) return 'sub';
     if (types.has('Local')) return 'local';
   }
-  const pathId = labelMap[bestPath] || bestPath;
-  return typeToClass(pathType(config, pathId));
+  return typeToClass(pathType(config, bestPathIdOf(row, labelMap)));
 }
 
 function classFromAttribution(config, attr, fallbackClass = 'unknown') {
@@ -250,9 +283,9 @@ function main() {
     const u = m.usage;
     if (!u) continue;
     const recs = recordsByModel.get(modelKey(m.model)) || [];
-    const fallbackPath = labelMap[m.bestPath] || m.bestPath || '';
+    const fallbackPath = bestPathIdOf(m, labelMap);
     const attr = summarizeAttribution(config, recs, m.model, fallbackPath);
-    const cls = classFromAttribution(config, attr, classifyFromRecords(config, recs, m.bestPath, labelMap));
+    const cls = classFromAttribution(config, attr, classifyFromRecords(config, recs, m, labelMap));
     byModelRows.push([
       m.model,
       attr.pathId,

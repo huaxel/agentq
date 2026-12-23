@@ -109,6 +109,26 @@ test('run() emits the canonical output shape', () => {
     assert.equal(typeof m.capHobby, 'number');
   }
 
+  // The cheapest path travels as a label for people and as an id for joins:
+  // every priced row carries both, and the id is a configured path.
+  const priced = out.models.filter(m => m.bestPath);
+  assert.ok(priced.length > 0, 'the fixture prices some models');
+  for (const m of priced) {
+    assert.equal(typeof m.bestPathId, 'string');
+    assert.ok(m.bestPathId, `${m.model} must carry the id its label names`);
+    assert.ok(
+      out.economics.some(p => p.id === m.bestPathId),
+      `${m.model}: bestPathId ${m.bestPathId} must be a configured path, not a label`,
+    );
+  }
+  // The fixture names its paths, so the label and the id differ: this is the
+  // case a reader could only recover by guessing from the label before the id
+  // was recorded.
+  const named = out.models.find(m => m.bestPath === 'Orbit Go');
+  assert.ok(named, 'the fixture prices a model on "Orbit Go"');
+  assert.equal(named.bestPathId, 'go');
+  assert.notEqual(named.bestPathId, named.bestPath, 'the id is not the label');
+
   // Registered-but-incomplete models must say which partitions are missing.
   for (const m of out.models.filter(x => x.registered && !x.complete)) {
     assert.ok(Array.isArray(m.missingPartitions) && m.missingPartitions.length > 0);
