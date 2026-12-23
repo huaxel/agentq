@@ -14,7 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const { runOnce, runAsync, prepareJobWorktree } = require('../src/runners/execute.js');
+const { runOnce, runAsync, prepareJobWorktree, attemptPathFor } = require('../src/runners/execute.js');
 const { ownStderr } = require('./helpers/stderr.js');
 
 function tmpdir() {
@@ -171,4 +171,56 @@ test('runOnce does not spawn if the sink cannot persist the launch coordinates',
   await assert.rejects(runOnce(job, { executor }, { sink }, { model: job.model, claim_token: 'current' }), /launch journal unavailable/);
   assert.equal(recovered.message, 'launch journal unavailable');
   assert.equal(fs.existsSync(path.join(root, 'launched')), false);
+});
+
+// The attempt's outcome row is attributed with the run's own config. Reading the
+// ambient home's config instead is silent: both setups are plausible, and only
+// one of them decided which quota path this run is charged to.
+test('attempt attribution reads the config the run was launched with', () => {
+  const previous = process.env.AGENTQ_HOME;
+  const home = tmpdir();
+  fs.mkdirSync(path.join(home, 'config'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, 'config', 'roi.config.json'),
+    JSON.stringify({ providerPathMap: { vendor: 'local' } }),
+  );
+  process.env.AGENTQ_HOME = home;
+  try {
+    const launchConfig = { providerPathMap: { vendor: 'go' } };
+
+    // A stored route wins outright: the job already knows where it ran.
+    assert.equal(attemptPathFor({ provider: 'claudemax' }, 'vendor/model-x', { config: launchConfig }), 'claudemax');
+
+    // No stored route: the model is attributed through the launch config.
+    assert.equal(attemptPathFor({}, 'vendor/model-x', { config: launchConfig }), 'go');
+
+    // The same call without a launch config falls back to the ambient home, which
+    // maps the same provider elsewhere. That difference is the bug this pins.
+    assert.equal(attemptPathFor({}, 'vendor/model-x'), 'local');
+
+    // An explicit config path is read instead of the home.
+    const launchPath = path.join(home, 'launch-roi.config.json');
+    fs.writeFileSync(launchPath, JSON.stringify({ providerPathMap: { vendor: 'codex' } }));
+    assert.equal(attemptPathFor({}, 'vendor/model-x', { roiConfigPath: launchPath }), 'codex');
+
+    // The router honours AGENTQ_ROI_CONFIG (resolvePaths' order), so attribution
+    // must too: otherwise the attempt is recorded on a path from the home setup
+    // while the model was routed by the env-named one.
+    const envPath = path.join(home, 'env-roi.config.json');
+    fs.writeFileSync(envPath, JSON.stringify({ providerPathMap: { vendor: 'claudemax' } }));
+    const previousConfig = process.env.AGENTQ_ROI_CONFIG;
+    process.env.AGENTQ_ROI_CONFIG = envPath;
+    try {
+      assert.equal(attemptPathFor({}, 'vendor/model-x'), 'claudemax');
+      assert.equal(attemptPathFor({}, 'vendor/model-x', { roiConfigPath: launchPath }), 'codex',
+        'an explicit option outranks the environment, as in resolvePaths');
+    } finally {
+      if (previousConfig === undefined) delete process.env.AGENTQ_ROI_CONFIG;
+      else process.env.AGENTQ_ROI_CONFIG = previousConfig;
+    }
+  } finally {
+    if (previous === undefined) delete process.env.AGENTQ_HOME;
+    else process.env.AGENTQ_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

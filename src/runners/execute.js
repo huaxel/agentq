@@ -73,19 +73,40 @@ function resolveAutoModel(storedModel, options = {}) {
 }
 
 /**
+ * The config this run attributes against: the one that routed it.
+ *
+ * Same precedence as `resolvePaths` (src/core/snapshot.js), which the router
+ * itself uses: an already-loaded `config`, else the option's path, else
+ * `AGENTQ_ROI_CONFIG`, else the home setup merged over the method defaults.
+ * Reading the ambient default regardless would attribute a run to paths from a
+ * different setup than the one that routed it — the same mistake as dropping a
+ * routing input, and silent for the same reason: both configs are plausible,
+ * only one is this run's.
+ *
+ * @param {{ config?: Record<string, any>, roiConfigPath?: string }} [options]
+ * @returns {Record<string, any>|null}
+ */
+function attributionConfig(options = {}) {
+  if (options.config) return options.config;
+  const configPath = options.roiConfigPath ?? process.env.AGENTQ_ROI_CONFIG ?? null;
+  return loadConfig(configPath);
+}
+
+/**
  * The quota path the attempt actually ran on: the routed provider persisted
  * on the job, else the explicit model's attributed path. Null when no path
  * is known — the caller then skips the row.
  *
  * @param {{ provider?: string|null }} [job]
  * @param {string|null} [model]
+ * @param {{ config?: Record<string, any>, roiConfigPath?: string }} [options]
  * @returns {string|null}
  */
-function attemptPathFor(job = {}, model = null) {
+function attemptPathFor(job = {}, model = null, options = {}) {
   if (job && typeof job.provider === 'string' && job.provider) return job.provider;
   if (typeof model !== 'string' || !model) return null;
   try {
-    return providerFor(model, loadConfig()) || null;
+    return providerFor(model, attributionConfig(options)) || null;
   } catch {
     return null;
   }
@@ -913,7 +934,7 @@ async function runOnce(job, options, source, preclaimed = null, attemptState = n
     // `ok` covers exit 0 with or without verification; only timeout/error
     // count against the path (verify_failed is a task failure, not infra).
     await recordAttemptOutcome(sink, job, {
-      path: attemptPathFor(job, model),
+      path: attemptPathFor(job, model, options),
       model,
       outcome: classifyOutcome({ timedOut: result.timedOut, exitCode, verified }),
     });

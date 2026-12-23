@@ -82,6 +82,10 @@ Precedence for every runtime path:
 Nothing falls back to the checkout, so a fresh clone cannot read someone else's
 data. A test enforces this for `src/` and `bin/`.
 
+The same order applies to the setup a *run* is attributed against: routing and
+the path-outcome row it writes read one config, so an `AGENTQ_ROI_CONFIG`
+run charges its attempts to the paths it actually routed by.
+
 ## Interactive use
 
 ```bash
