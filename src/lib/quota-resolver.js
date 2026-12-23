@@ -101,7 +101,7 @@ function checkModel(model, opts = {}) {
     // Not a runnable: still attribute a path so the report names where the
     // model would spend quota, but it can never be eligible.
     try {
-      pathId = attributePath(loadConfig(opts.configPath), model).pathId;
+      pathId = attributePath(loadConfigFor({ configPath: opts.configPath }), model).pathId;
     } catch {
       pathId = '';
     }

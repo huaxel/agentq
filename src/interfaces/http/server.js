@@ -23,7 +23,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { openDb, initSchema } = require('../../queue/db.js');
 const dbModule = require('../../queue/db.js');
-const { loadConfig } = require('../../lib/model-picker.js');
+const { loadConfigFor } = require('../../lib/model-picker.js');
 const { resolveAutoModel: resolveAutoModelFor, storedTier, DEFAULT_TIER } = require('../../core/auto-model.js');
 const { getCapacity, resolvePaths } = require('../../core/snapshot.js');
 const { loadPathHealth } = require('../../queue/path-health.js');
@@ -153,7 +153,9 @@ function main(argv, control = {}) {
   let config = null;
   if (!opts.migrate && !opts.recover) {
     try {
-      config = loadConfig(opts.config);
+      // The setup this server validates and routes against, in the documented
+      // order: --config, then AGENTQ_ROI_CONFIG, then the home setup.
+      config = loadConfigFor({ configPath: opts.config });
       // Read the quota snapshot once at boot so a malformed file fails loudly
       // here instead of silently skipping every 'auto' task at claim time.
       getCapacity({ quotaPath: opts.quota });

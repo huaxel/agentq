@@ -28,4 +28,23 @@ function loadConfig(configPath = null) {
   return load(path.basename(configPath));
 }
 
-module.exports = { loadConfig };
+/**
+ * The setup to attribute or validate against, in the documented order:
+ * an explicit option, then `AGENTQ_ROI_CONFIG`, then the home setup merged
+ * over the method defaults.
+ *
+ * Every attribution reader used to call `loadConfig()` with no argument, which
+ * is the third case only: the environment override `docs/agentq.md` and
+ * `.env.example` promise was honoured by `resolvePaths` (routing) and by
+ * nothing that attributed or validated a provider, so a run could be routed by
+ * one setup and charged to another, and an enqueue named after the other
+ * setup's paths was refused.
+ *
+ * @param {{ configPath?: string|null }} [options]
+ * @returns {Record<string, any>}
+ */
+function loadConfigFor(options = {}) {
+  return loadConfig(options.configPath ?? process.env.AGENTQ_ROI_CONFIG ?? null);
+}
+
+module.exports = { loadConfig, loadConfigFor };
