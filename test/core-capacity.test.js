@@ -267,6 +267,19 @@ test('a path with no windows counts as full headroom but still needs a fresh obs
   assert.equal(fresh.resetsAt, null);
   const stale = readCapacity(snapshot({ clinepass: { updatedAt: LONG_AGO, windows: [] } }), { now: NOW }).get('clinepass');
   assert.equal(stale.state, 'unknown');
+  // The 100 above described the window set, not a measurement, so an unknown
+  // entry must not carry it: consumers that complement or sort by the number do
+  // not all read the state first.
+  assert.equal(stale.headroomPct, null);
+  assert.equal(stale.reason, 'quota data stale');
+
+  // A measured percentage survives staleness: it is history, dated by observedAt.
+  const measured = readCapacity(
+    snapshot({ codex: { updatedAt: LONG_AGO, windows: [{ usedPercent: 60 }] } }),
+    { now: NOW },
+  ).get('codex');
+  assert.equal(measured.state, 'unknown');
+  assert.equal(measured.headroomPct, 40);
 });
 
 test('a missing path is unknown with no quota data', () => {

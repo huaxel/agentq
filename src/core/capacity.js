@@ -279,8 +279,12 @@ function readCapacity(
     }
 
     // No windows at all: the path reports no usage, so treat it as full
-    // headroom. Staleness is still applied below.
-    if (headroomPct === null) headroomPct = 100;
+    // headroom. This is a statement about the *window set* (nothing is
+    // limiting), not a measurement, and it is only meaningful while the state
+    // says the observation is usable — see the `unknown` case below.
+    /** @type {boolean} */
+    const inventedHeadroom = headroomPct === null;
+    if (inventedHeadroom) headroomPct = 100;
 
     const stale = observedMs === null || now - observedMs > maxAgeMs;
     /** @type {CapacityEntry['state']} */
@@ -309,6 +313,14 @@ function readCapacity(
         ? `headroom below threshold (${bindingWindow}: ${formatPct(headroomPct)}% left)`
         : 'headroom below threshold';
     }
+
+    // An unobserved path must not report a percentage: `unknown` plus a number
+    // reads as a measurement to every consumer that plots, complementary
+    // (100 - headroom) or sorts by it, and those readers do not all check the
+    // state first. A *measured* percentage survives here even when the entry is
+    // unknown for staleness — `observedAt` and `stale` say when it was taken,
+    // so the number is history, not a lie.
+    if (state === 'unknown' && inventedHeadroom) headroomPct = null;
 
     map.set(pathId, {
       path: pathId,

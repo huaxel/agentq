@@ -108,6 +108,20 @@ test('--check on a model outside the catalog reports unknown capacity and inelig
   assert.match(checked.reasons.join(' '), /not a runnable/);
 });
 
+test('--check reports no percentage for a path nobody observed', () => {
+  // A path present in quota.json with no windows and an old observation: the
+  // state is unknown, so reporting 100% headroom (and 0% used) would present a
+  // guess as a measurement to anything that complements or sorts by it.
+  const quota = quotaFixture({ codex: null });
+  quota.paths.mistral = { updatedAt: '2020-01-01T00:00:00.000Z', windows: [] };
+  const fixture = writeRoutingFixture({ quota });
+  const checked = JSON.parse(run(['--check', CHEAP_MODEL, '--json'], fixture).stdout);
+  assert.equal(checked.capacity.state, 'unknown');
+  assert.equal(checked.capacity.headroomPct, null);
+  assert.equal(checked.headroom, null);
+  assert.equal(checked.usedPercent, null);
+});
+
 test('--all --json reports every tier', () => {
   const fixture = writeRoutingFixture();
   const result = run(['--all', '--json'], fixture);
