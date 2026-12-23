@@ -171,6 +171,7 @@ pricing + benchmark inputs ────────┘          │
 | `examples/home/config/` | fictional setup `agentq home init` copies |
 | `$AGENTQ_HOME/config/` | your setup: subscriptions, fees, provider mappings, aliases, runnables |
 | `$AGENTQ_HOME/data/` | benchmark registry, per-machine usage bundles, quota, prices, snapshots, queue |
+| `roam-plugin/` | read-only Pi Roam plugin (`local.agentq`): routing, capacity, queue and ROI inside Roam |
 
 The implementation is plain CommonJS on Node 22. Runtime code imports two
 external packages — the provider usage fetcher and `ws` for the dashboard — and
@@ -185,6 +186,7 @@ install from any `pi` on `PATH`.
 - [Data pipeline design and source caveats](docs/data-pipeline.md)
 - [Knowledge factory: store, CLI, and gate](docs/knowledge-factory.md)
 - [Knowledge factory design rationale](docs/knowledge-factories-design.md)
+- [Pi Roam plugin: `local.agentq`](docs/pi-roam-plugin.md)
 - [Model tier policy](.agents/skills/agentq/references/MODEL-TIERS.md)
 
 [AGENTS.md](AGENTS.md) is the contributor entry point: the contracts the checks
