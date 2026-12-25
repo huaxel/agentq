@@ -555,6 +555,26 @@ function runVerify(command, cwd) {
   return { passed: result.status === 0, exitCode: result.status ?? 1, output };
 }
 
+// The identity captures are bounded by wall clock, so a loaded machine can miss
+// the default budget on work that would otherwise be identical. That reads as
+// "identity unavailable", which silently downgrades a passed verification to
+// `unverified` — the failure mode looks like a model problem, not a busy host.
+// Retry once with a wider budget: the digest comparison is untouched, so a
+// retry can turn an unknown into an answer, never a mismatch into a pass.
+//
+// Accepted cost: on a stalled host the `before` capture can now sample up to 17s
+// after the executor exits instead of 2s, so a process orphaned by a clean exit
+// has a wider window in which to write before the baseline is taken. That window
+// only opens when the first capture already timed out, which needs a host slow
+// enough that a surviving writer is the smaller problem.
+const SNAPSHOT_RETRY_MAX_MS = 15_000;
+
+function snapshotIdentity(worktree, capture = captureGitSnapshot) {
+  const first = capture(worktree);
+  if (first.available || first.reason !== 'snapshot-timeout') return first;
+  return capture(worktree, { maxMs: SNAPSHOT_RETRY_MAX_MS });
+}
+
 function sleep(ms) {
   if (ms <= 0) return Promise.resolve();
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -884,7 +904,7 @@ async function runOnce(job, options, source, preclaimed = null, attemptState = n
       nextStatus = verified ? 'succeeded' : 'unverified';
     } else if (options.verify && worktree) {
       const startedAt = nowIso();
-      const before = captureGitSnapshot(worktree);
+      const before = snapshotIdentity(worktree);
       // Verification executes agent-modified code through the same boundary.
       // The sandbox command is asynchronous; identity captures are separately bounded.
       let verifyResult;
@@ -904,7 +924,7 @@ async function runOnce(job, options, source, preclaimed = null, attemptState = n
       } else {
         verifyResult = runVerify(options.verify, worktree);
       }
-      const after = captureGitSnapshot(worktree);
+      const after = snapshotIdentity(worktree);
       const unchanged = before.available && after.available ? before.digest === after.digest
         : (before.available !== after.available ? false : null);
       verification = {
@@ -1010,6 +1030,7 @@ module.exports = {
   resolveHarness,
   resolveExecutor,
   runVerify,
+  snapshotIdentity,
   trustedWorktreeLabel,
   isSafeBranchName,
   commitPolicyOf,

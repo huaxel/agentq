@@ -18,6 +18,7 @@
     "roi-tracker": "src/roi-tracker/tracker.js",
     "agentq": "bin/agentq.js",
     "kf": "bin/kf.js",
+    "gsheet": "bin/gsheet.js",
     "agentq-mcp": "bin/agentq-mcp.js",
     "orchestrator": "src/interfaces/http/server.js"
   },
@@ -54,6 +55,7 @@
     "orchestrator": "node src/interfaces/http/server.js",
     "resolve-model": "node src/lib/quota-resolver.js",
     "capacity": "node bin/capacity.js",
+    "gsheet": "node bin/gsheet.js",
     "update-tiers": "./bin/update-workflow-tiers.sh",
     "test": "node --test test/ gscripts/",
     "test:roam-plugin": "if [ -d roam-plugin/node_modules ]; then npm --prefix roam-plugin run typecheck && npm --prefix roam-plugin test && npm --prefix roam-plugin run test:page; else echo 'roam-plugin: skipped (cd roam-plugin && npm install --ignore-scripts)'; fi",

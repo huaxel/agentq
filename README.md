@@ -188,6 +188,7 @@ install from any `pi` on `PATH`.
 - [Knowledge factory design rationale](docs/knowledge-factories-design.md)
 - [Pi Roam plugin: `local.agentq`](docs/pi-roam-plugin.md)
 - [Model tier policy](.agents/skills/agentq/references/MODEL-TIERS.md)
+- [Reading and writing Google Sheets: gsheet CLI](docs/gsheet.md)
 
 [AGENTS.md](AGENTS.md) is the contributor entry point: the contracts the checks
 enforce, the Node requirement, and the verification commands.
@@ -213,17 +214,6 @@ Tests use synthetic fixtures under `testdata/home/`; real configuration and
 usage remain in `AGENTQ_HOME` and are not part of the repository.
 
 ## Development
-
-```bash
-npm run check        # lint + type-check + tests
-npm run ci           # check + build dashboard/CSVs
-npm run verify       # verify the user's AGENTQ_HOME after scoring changes
-npm run verify:fixtures # check the synthetic golden regression in testdata/home
-
-# Optional aliases
-just ci
-just --list          # every alias (thin wrappers over the npm scripts)
-```
 
 `npm run typecheck` is two scoped gates, not a whole-tree TypeScript port.
 `tsc --noEmit` checks only the JavaScript files that opt in with `// @ts-check`
