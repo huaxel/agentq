@@ -18,9 +18,9 @@
  * observed token mix and hands them here.
  */
 
-const { modelKey } = require('../lib/model-key.js');
-const { pathPrice, priceTable } = require('../lib/path-prices.js');
-const { activeFundingEntries, activeSubscriptionNames, quotaPathId } = require('../lib/subscriptions.js');
+const { modelKey } = require('@juanbenjumea/roi-tracker/lib/model-key.js');
+const { pathPrice, priceTable } = require('@juanbenjumea/roi-tracker/lib/path-prices.js');
+const { activeFundingEntries, activeSubscriptionNames, quotaPathId } = require('@juanbenjumea/roi-tracker/lib/subscriptions.js');
 const { mixFor } = require('./token-mix.js');
 
 /**

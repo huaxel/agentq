@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { fetchMistralQuotaEntry } = require('../src/lib/provider-usage.js');
+const { fetchMistralQuotaEntry } = require('@juanbenjumea/roi-tracker/lib/provider-usage.js');
 const { resolveAutoModel } = require('../src/core/auto-model.js');
 const { buildCatalog } = require('../src/core/catalog.js');
 const { CHEAP_MODEL, STRONG_MODEL, writeRoutingFixture } = require('./helpers/routing-fixture.js');

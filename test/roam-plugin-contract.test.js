@@ -22,8 +22,8 @@ const path = require('node:path');
 const test = require('node:test');
 
 const { openDb, initSchema } = require('../src/queue/db.js');
-const { buildEconomics } = require('../src/roi-tracker/economics.js');
-const { underwaterAlerts } = require('../src/lib/alerts.js');
+const { buildEconomics } = require('@juanbenjumea/roi-tracker/economics.js');
+const { underwaterAlerts } = require('@juanbenjumea/roi-tracker/lib/alerts.js');
 
 const ROOT = path.join(__dirname, '..');
 

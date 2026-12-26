@@ -29,7 +29,7 @@
 
 const { capacityFor } = require('./capacity.js');
 const { shortlist } = require('./shortlist.js');
-const { modelKey } = require('../lib/model-key.js');
+const { modelKey } = require('@juanbenjumea/roi-tracker/lib/model-key.js');
 const {
   TRACK_RECORD_MIN_LOWER,
   TRACK_RECORD_MIN_N,

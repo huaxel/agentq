@@ -89,7 +89,7 @@ Neither wrapper has a default model: a missing model is a usage error (exit 2),
 so a dropped subscription is never spent silently. `agentq` always passes the
 resolved model as the second argument.
 
-Both capture session JSONL for cost tracking and support `AGENTQ_STOP_WHEN` for natural-language stop conditions. See [`PIPELINE-DATA.md`](PIPELINE-DATA.md) for how session data flows into ROI.
+Both capture session JSONL for cost tracking and support `AGENTQ_STOP_WHEN` for natural-language stop conditions. See [pipeline data flow](https://github.com/huaxel/roi-tracker/blob/main/docs/pipeline-data.md) for how session data flows into ROI.
 
 ### Key files
 

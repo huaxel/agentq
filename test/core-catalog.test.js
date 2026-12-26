@@ -10,11 +10,11 @@ const path = require('node:path');
 const test = require('node:test');
 
 const { buildCatalog, loadRunnables } = require('../src/core/catalog.js');
-const { subscriptionStatus, canonicalQuotaPath } = require('../src/lib/subscriptions.js');
-const { modelKey } = require('../src/lib/model-key.js');
+const { subscriptionStatus, canonicalQuotaPath } = require('@juanbenjumea/roi-tracker/lib/subscriptions.js');
+const { modelKey } = require('@juanbenjumea/roi-tracker/lib/model-key.js');
 
 const ROOT = path.join(__dirname, '..');
-const FIXTURE_HOME = path.join(ROOT, 'testdata', 'home');
+const FIXTURE_HOME = path.join(ROOT, 'node_modules', '@juanbenjumea', 'roi-tracker', 'testdata', 'home');
 const FIXTURE_RUNNABLES = path.join(FIXTURE_HOME, 'config', 'runnables.json');
 
 function writeTemp(payload) {
@@ -158,7 +158,7 @@ test('every non-null fixture modelKey matches a generated ROI row', () => {
   const childProcess = require('node:child_process');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-catalog-home-'));
   fs.cpSync(FIXTURE_HOME, home, { recursive: true });
-  childProcess.execFileSync(process.execPath, [path.join(ROOT, 'src', 'roi-tracker', 'pipeline.js')], {
+  childProcess.execFileSync(process.execPath, [path.join(ROOT, 'node_modules', '@juanbenjumea', 'roi-tracker', 'src', 'pipeline.js')], {
     env: { ...process.env, AGENTQ_HOME: home },
     stdio: 'pipe',
   });

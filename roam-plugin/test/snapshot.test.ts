@@ -133,8 +133,8 @@ it("prefers explicit dbPath and ignores blank AGENTQ_DB env vars", () => {
 	}
 });
 
-it("reads capacity and tier recommendations cleanly against the repository testdata/home fixture", () => {
-	const fixtureHome = path.join(AGENTQ_ROOT, "testdata", "home");
+it("reads capacity and tier recommendations cleanly against the ROI package testdata/home fixture", () => {
+	const fixtureHome = path.join(AGENTQ_ROOT, "node_modules", "@juanbenjumea", "roi-tracker", "testdata", "home");
 	const snapshot = readSnapshot({ root: AGENTQ_ROOT, home: fixtureHome });
 	assert.equal(snapshot.home, fixtureHome);
 	assert.equal(snapshot.capacity.length > 0, true);

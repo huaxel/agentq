@@ -12,13 +12,16 @@
  *   runners     worktree preparation + executors
  *   interfaces  cli / http / mcp adapters
  *   bin         composition roots (thin entry points)
- *   roi-tracker the separate ROI product
+ *
+ * The ROI product is a separate package (github.com/huaxel/roi-tracker). This
+ * tree reaches it by package name only, and its own test/boundary.test.js keeps
+ * it from reaching back.
  *
  * Allowed edges are listed in ALLOWED; anything else fails with file:line and
  * the resolved target, so a violation is fixed by moving code, not by widening
  * the table. Two deliberate narrowings are expressed separately:
  *
- *   - core may use only the lib leaves listed in CORE_LIB_LEAVES;
+ *   - core may use no lib file, and only the ROI modules in CORE_ROI_LEAVES;
  *   - lib may require core only from the one CLI adapter in LIB_CORE_ADAPTERS.
  *
  * Relative requires must be static string literals. A dynamic relative
@@ -48,7 +51,6 @@ function layerOf(rel) {
   if (rel.startsWith('src/interfaces/http/')) return 'interface:http';
   if (rel.startsWith('src/interfaces/mcp/')) return 'interface:mcp';
   if (rel.startsWith('src/lib/')) return 'lib';
-  if (rel.startsWith('src/roi-tracker/')) return 'roi';
   if (rel.startsWith('src/knowledge/')) return 'knowledge';
   return 'unknown';
 }
@@ -56,13 +58,12 @@ function layerOf(rel) {
 /**
  * layer -> layers it may require.
  *
- * Note what is absent: core may not reach queue/runners/interfaces/roi; an
+ * Note what is absent: core may not reach lib/queue/runners/interfaces; an
  * interface may require its own files but never a DIFFERENT interface (shared
- * code goes down a layer); roi-tracker may not require core, queue, runners or
- * interfaces.
+ * code goes down a layer).
  */
 const ALLOWED = {
-  core: ['core', 'lib'],
+  core: ['core'],
   lib: ['lib', 'core'],
   queue: ['queue', 'core', 'lib'],
   runners: ['runners', 'core', 'lib', 'queue'],
@@ -71,28 +72,30 @@ const ALLOWED = {
   'interface:mcp': ['interface:mcp', 'core', 'lib', 'queue', 'runners'],
   knowledge: ['knowledge'],
   bin: ['knowledge', 'bin', 'core', 'lib', 'queue', 'runners', 'interface:cli', 'interface:http', 'interface:mcp'],
-  roi: ['roi', 'lib'],
 };
 
+/** The ROI product: a separate package, reachable only through its `exports`. */
+const ROI_PACKAGE = '@juanbenjumea/roi-tracker';
+const ROI_EXPORTS = require('@juanbenjumea/roi-tracker/package.json').exports;
+
 /**
- * The only lib files core may require: pure leaves with no product imports.
+ * The only ROI package modules core may require: pure leaves.
  *
- * home.js is here because the snapshot and catalog own path resolution for
- * every interface, and runtime paths now come from AGENTQ_HOME rather than the
- * checkout. It is a leaf: it reads JSON and computes paths, and requires only
- * lib/load.js (another leaf).
+ * lib/home.js is here because the snapshot and catalog own path resolution for
+ * every interface, and runtime paths come from AGENTQ_HOME rather than the
+ * checkout. It reads JSON and computes paths, and requires only lib/load.js.
  */
-const CORE_LIB_LEAVES = new Set([
-  'src/lib/aa-pricing.js',
-  'src/lib/home.js',
-  'src/lib/model-key.js',
-  'src/lib/path-attribution.js',
-  'src/lib/path-coverage.js',
+const CORE_ROI_LEAVES = new Set([
+  'lib/aa-pricing.js',
+  'lib/home.js',
+  'lib/model-key.js',
+  'lib/path-attribution.js',
+  'lib/path-coverage.js',
   // The subscription's own price list: pure (no fs, no env, no clock beyond the
   // injected `now`), and the config validator needs the same shape rules.
-  'src/lib/path-prices.js',
-  'src/lib/subscriptions.js',
-]);
+  'lib/path-prices.js',
+  'lib/subscriptions.js',
+].map((name) => `${ROI_PACKAGE}/${name}`));
 
 /**
  * The only lib files allowed to require core: quota-resolver is a CLI adapter
@@ -184,7 +187,7 @@ for (const entry of allRequires) {
 }
 
 test('the layered source tree exists and is scanned', () => {
-  const layers = ['src/core', 'src/lib', 'src/queue', 'src/runners', 'src/interfaces/cli', 'src/interfaces/http', 'src/interfaces/mcp', 'src/roi-tracker', 'src/knowledge', 'bin'];
+  const layers = ['src/core', 'src/lib', 'src/queue', 'src/runners', 'src/interfaces/cli', 'src/interfaces/http', 'src/interfaces/mcp', 'src/knowledge', 'bin'];
   for (const layer of layers) {
     assert.ok(fs.existsSync(path.join(ROOT, layer)), `missing layer directory: ${layer}`);
   }
@@ -231,28 +234,36 @@ test('requires only cross layers in the allowed direction', () => {
       violations.push(`${entry.file}:${entry.line} -> ${target} (${from} must not require ${to})`);
       continue;
     }
-    if (from === 'core' && to === 'lib' && !CORE_LIB_LEAVES.has(target)) {
-      violations.push(`${entry.file}:${entry.line} -> ${target} (core may only use the lib leaves in CORE_LIB_LEAVES)`);
-    }
     if (from === 'lib' && to === 'core' && !LIB_CORE_ADAPTERS.has(entry.file)) {
       violations.push(`${entry.file}:${entry.line} -> ${target} (only LIB_CORE_ADAPTERS may require core)`);
-    }
-    // A lib adapter that reaches core would let the ROI tracker reach core
-    // transitively.
-    if (from === 'roi' && LIB_CORE_ADAPTERS.has(target)) {
-      violations.push(`${entry.file}:${entry.line} -> ${target} (roi-tracker must not reach core through a lib adapter)`);
     }
   }
   assert.deepEqual(violations, []);
 });
 
-test('core requires only node: built-ins besides its relative edges', () => {
+test('the ROI package is reached by name, through its exports', () => {
+  const violations = [];
+  let uses = 0;
+  for (const entry of allRequires) {
+    if (entry.dynamic || !entry.specifier.startsWith(ROI_PACKAGE)) continue;
+    uses++;
+    const subpath = `.${entry.specifier.slice(ROI_PACKAGE.length)}`;
+    if (!Object.hasOwn(ROI_EXPORTS, subpath)) {
+      violations.push(`${entry.file}:${entry.line} -> ${entry.specifier} (not in the package's exports)`);
+    }
+  }
+  assert.deepEqual(violations, []);
+  assert.ok(uses > 10, `expected the scan to see ROI package requires, saw ${uses}`);
+});
+
+test('core requires only node: built-ins and the ROI leaves besides its relative edges', () => {
   // Core stays pure: no npm packages and no bare built-in names that dodge the
   // explicit `node:` prefix.
   const violations = allRequires
     .filter((entry) => !entry.dynamic && layerOf(entry.file) === 'core')
     .filter((entry) => !entry.specifier.startsWith('.') && !entry.specifier.startsWith('node:'))
-    .map((entry) => `${entry.file}:${entry.line} -> ${entry.specifier} (core may only require node: built-ins)`);
+    .filter((entry) => !CORE_ROI_LEAVES.has(entry.specifier))
+    .map((entry) => `${entry.file}:${entry.line} -> ${entry.specifier} (core may only require node: built-ins and CORE_ROI_LEAVES)`);
   assert.deepEqual(violations, []);
 });
 

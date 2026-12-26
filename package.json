@@ -1,7 +1,7 @@
 {
   "name": "agentq",
   "version": "0.2.0",
-  "description": "Capacity-aware dispatcher for coding agents: quota, model scores and a task queue, exposed over MCP, backed by a local subscription ROI tracker.",
+  "description": "Capacity-aware dispatcher for coding agents: quota, model scores and a task queue, exposed over MCP. Reads the scores and quota written by @juanbenjumea/roi-tracker.",
   "license": "MIT",
   "private": true,
   "engines": {
@@ -14,8 +14,6 @@
     "typescript": "^5.8.0"
   },
   "bin": {
-    "roi-refresh": "src/roi-tracker/refresh.js",
-    "roi-tracker": "src/roi-tracker/tracker.js",
     "agentq": "bin/agentq.js",
     "kf": "bin/kf.js",
     "gsheet": "bin/gsheet.js",
@@ -23,28 +21,9 @@
     "orchestrator": "src/interfaces/http/server.js"
   },
   "scripts": {
-    "export": "uvx --with openpyxl python scripts/export-from-xlsx.py",
-    "refresh": "node src/roi-tracker/refresh.js",
-    "refresh:fresh": "node src/roi-tracker/refresh.js --fresh",
-    "refresh:quick": "node src/roi-tracker/refresh.js --offline --max-age-min 60",
-    "refresh:sync": "node src/roi-tracker/refresh.js --sync-git",
-    "collect-machine": "node src/roi-tracker/collect/machine.js",
-    "collect-value-run": "node src/roi-tracker/collect/value-run.js",
-    "collect-pricing": "node src/roi-tracker/collect/pricing.js",
-    "collect-usage": "node src/roi-tracker/collect/usage.js",
-    "collect-quota": "node --experimental-strip-types src/roi-tracker/collect/quota.js",
-    "aa-sync": "node src/roi-tracker/collect/aa.js",
-    "aa-propose": "node src/roi-tracker/collect/aa-propose.js",
-    "collect": "npm run collect-machine --",
-    "collect:sync": "npm run collect-machine -- --tokscale --daily --sync-git",
-    "tracker": "node src/roi-tracker/tracker.js",
-    "pipeline": "node src/roi-tracker/pipeline.js",
-    "render": "node src/roi-tracker/render-html.js",
-    "serve": "node src/roi-tracker/serve.js",
-    "verify": "node src/roi-tracker/verify.js",
-    "verify:fixtures": "node src/roi-tracker/verify.js --home ${AGENTQ_FIXTURE_HOME:-testdata/home}",
-    "fixtures:golden": "node src/roi-tracker/verify.js --home ${AGENTQ_FIXTURE_HOME:-testdata/home} --refresh",
-    "export-csv": "node src/roi-tracker/export-csv.js",
+    "refresh": "roi-refresh",
+    "collect-quota": "node --experimental-strip-types node_modules/@juanbenjumea/roi-tracker/src/collect/quota.js",
+    "tracker": "roi-tracker",
     "agentq": "node bin/agentq.js",
     "agentq:menu": "node src/interfaces/cli/menu.js",
     "agentq:workflow": "node bin/agentq.js --workflow",
@@ -57,27 +36,17 @@
     "capacity": "node bin/capacity.js",
     "gsheet": "node bin/gsheet.js",
     "update-tiers": "./bin/update-workflow-tiers.sh",
-    "test": "node --test test/ gscripts/",
+    "test": "env $(git rev-parse --local-env-vars | sed 's/^/-u /') node --test \"test/**/*.test.js\" \"test/**/*.test.mjs\"",
     "test:roam-plugin": "if [ -d roam-plugin/node_modules ]; then npm --prefix roam-plugin run typecheck && npm --prefix roam-plugin test && npm --prefix roam-plugin run test:page; else echo 'roam-plugin: skipped (cd roam-plugin && npm install --ignore-scripts)'; fi",
-    "lint": "biome check src/ test/ testdata/ bin/ scripts/ docs/*.md biome.json package.json tsconfig.json README.md justfile --no-errors-on-unmatched --files-ignore-unknown=true",
+    "lint": "biome check src/ test/ bin/ scripts/ docs/*.md biome.json package.json tsconfig.json README.md justfile --no-errors-on-unmatched --files-ignore-unknown=true",
     "typecheck": "tsc --noEmit && node scripts/check-js-syntax.js",
-    "check": "npm run lint && npm run typecheck && bash -n pi-issue.sh pi-task.sh claude-issue.sh claude-task.sh pi-workflow.sh bin/*.sh .agents/skills/agentq/scripts/*.sh && npm test && npm run test:roam-plugin && npm run knowledge:check && npm run verify:fixtures",
-    "ci": "npm run check && npm run build:fixtures",
-    "ci:isolated": "fixture_home=$(mktemp -d) && trap 'rm -rf \"$fixture_home\"' EXIT && cp -R testdata/home/. \"$fixture_home/\" && AGENTQ_HOME=\"$fixture_home\" AGENTQ_FIXTURE_HOME=\"$fixture_home\" npm run ci",
-    "build:fixtures": "AGENTQ_HOME=${AGENTQ_FIXTURE_HOME:-testdata/home} node src/roi-tracker/pipeline.js && AGENTQ_HOME=${AGENTQ_FIXTURE_HOME:-testdata/home} node src/roi-tracker/render-html.js && AGENTQ_HOME=${AGENTQ_FIXTURE_HOME:-testdata/home} node src/roi-tracker/export-csv.js",
-    "build": "npm run pipeline && npm run render && npm run export-csv",
-    "collect-tokscale": "node src/roi-tracker/collect/tokscale.js",
-    "golden:refresh": "npm run verify -- --refresh",
-    "clean": "node scripts/clean-generated.js",
-    "docker-build": "docker build -t sub-roi-dashboard .",
-    "docker-up": "docker compose up --build -d",
-    "docker-down": "docker compose down",
-    "docker-restart": "docker compose down && docker compose up --build -d",
-    "docker-logs": "docker compose logs -f"
+    "check": "npm run lint && npm run typecheck && bash -n pi-issue.sh pi-task.sh claude-issue.sh claude-task.sh pi-workflow.sh bin/*.sh .agents/skills/agentq/scripts/*.sh && npm test && npm run test:roam-plugin && npm run knowledge:check",
+    "ci": "npm run check",
+    "ci:isolated": "fixture_home=$(mktemp -d) && trap 'rm -rf \"$fixture_home\"' EXIT && cp -R node_modules/@juanbenjumea/roi-tracker/testdata/home/. \"$fixture_home/\" && AGENTQ_HOME=\"$fixture_home\" npm run ci"
   },
   "dependencies": {
+    "@juanbenjumea/roi-tracker": "github:huaxel/roi-tracker#v0.1.0",
     "@juanbenjumea/pi-provider-usage-fetcher": "^0.3.6",
-    "tokscale": "^4.13.0",
     "ws": "8.23.1"
   }
 }

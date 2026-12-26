@@ -22,7 +22,7 @@ function summarizeQuota(snapshot, key, { now = Date.now(), maxAgeHours = 6 } = {
   const base = { bucket: key, scope: 'collector-aggregate', accountResolved: false, modelResolved: false,
     observedAt: Number.isFinite(updated) ? new Date(updated).toISOString() : null, recheckAt: null };
   // Windows labeled 'error:*' are collector failure markers for one dead
-  // sub-account (see bin/collect-opencode-quota.js), not observed limits.
+  // sub-account (see @juanbenjumea/roi-tracker/bin/collect-opencode-quota.js), not observed limits.
   // A healthy sibling sub still serves traffic under failover, so error
   // markers must neither grant headroom nor block the aggregate; with only
   // error markers left there is no usable observation at all.

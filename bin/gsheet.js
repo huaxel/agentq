@@ -27,7 +27,7 @@
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { homeDataDir } = require('../src/lib/home.js');
+const { homeDataDir } = require('@juanbenjumea/roi-tracker/lib/home.js');
 const { parseTsv, formatTsv } = require('../src/lib/gsheets/tsv.js');
 const { verifyWrite, verifyExpected } = require('../src/lib/gsheets/verify.js');
 const { auditSpreadsheet } = require('../src/lib/gsheets/audit.js');

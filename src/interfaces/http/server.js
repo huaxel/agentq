@@ -28,7 +28,7 @@ const { resolveAutoModel: resolveAutoModelFor, storedTier, DEFAULT_TIER } = requ
 const { getCapacity, resolvePaths } = require('../../core/snapshot.js');
 const { loadPathHealth } = require('../../queue/path-health.js');
 const { loadTrackRecords } = require('../../queue/track-records.js');
-const { homeDataPath } = require('../../lib/home.js');
+const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 const { handleRequest, memoizeWithTtl, broadcastSse, closeSseClients } = require('./routes.js');
 const DASHBOARD_HTML = require('./dashboard-html.js');
 

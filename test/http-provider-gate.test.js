@@ -25,7 +25,7 @@ const { OrchestratorSource } = require('../src/queue/sources.js');
 
 const ROOT = path.join(__dirname, '..');
 const SERVER = path.join(ROOT, 'src', 'interfaces', 'http', 'server.js');
-const FIXTURE_CONFIG = path.join(ROOT, 'testdata', 'home', 'config');
+const FIXTURE_CONFIG = path.join(ROOT, 'node_modules', '@juanbenjumea', 'roi-tracker', 'testdata', 'home', 'config');
 
 /** A setup shaped like a real one, with one alias entry whose funded path is `go`. */
 function makeHome() {

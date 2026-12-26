@@ -60,11 +60,11 @@ $AGENTQ_HOME/                       # default: ${XDG_CONFIG_HOME:-~/.config}/age
 
 ```bash
 agentq home            # print the resolved home and which config files exist
-agentq home init       # create config/ + data/ and copy examples/home/config
+agentq home init       # create config/ + data/ and copy @juanbenjumea/roi-tracker/examples/home/config
 agentq home init --force   # overwrite existing config files with the examples
 ```
 
-`agentq home init` seeds `examples/home/config/`, which contains fictional
+`agentq home init` seeds `@juanbenjumea/roi-tracker/examples/home/config/`, which contains fictional
 subscriptions and path maps — edit them to describe your own setup. The score
 weights, tier thresholds, partition maps and Claude job permissions are the
 method, tracked in `config/defaults/`, and are merged underneath your setup
@@ -740,14 +740,14 @@ Routing is data-driven, not a hard-coded ladder:
 
 Coverage and runnables are different questions. `paths[].models` says "this
 subscription offers this model" — a list of model keys (normalized with
-`src/lib/model-key.js`), or `["*"]` for a metered pay-per-token path that serves
+`@juanbenjumea/roi-tracker/lib/model-key.js`), or `["*"]` for a metered pay-per-token path that serves
 whatever the registry lists; a missing or empty list covers nothing. A runnable
 says "I have wired this model for dispatch on this path". A runnable's path is a
 quota path id, so coverage is the union over every config entry that funds it
 through `sourcePath` — a newer plan for the same quota path covers what it
 serves, even when an older entry's model list is stale. Scoring needs
 coverage, so a model can be scored without a runnable, but a runnable whose
-path does not cover its `modelKey` is a setup mistake: `npm run verify` fails
+path does not cover its `modelKey` is a setup mistake: roi-tracker's `npm run verify` fails
 with `runnable <id>: path <path> does not cover <modelKey>`, and `agentq pick`
 warns instead of refusing to route. Coverage lives in your config, never in the
 benchmark registry, so a new subscription is one config entry and a registry row
@@ -1649,7 +1649,7 @@ To make them routable:
 1. add the 5.5 models to the ROI registry so `$AGENTQ_HOME/data/roi-output.json` has a row per
    model (`npm run refresh`);
 2. set the runnable's `modelKey` to that row's normalized key
-   (`claude-sonnet-5-5`, see `src/lib/model-key.js`);
+   (`claude-sonnet-5-5`, see `@juanbenjumea/roi-tracker/lib/model-key.js`);
 3. confirm with
    `npm run resolve-model -- --check claude/claude-sonnet-5-5 --json` that the
    entry is scored and its quota path has fresh capacity. Until step 2 it

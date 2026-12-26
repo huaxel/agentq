@@ -15,7 +15,7 @@
 
 const { recommend } = require('./snapshot.js');
 const { TIER_FLOORS } = require('./routing.js');
-const { attributePath } = require('../lib/path-attribution.js');
+const { attributePath } = require('@juanbenjumea/roi-tracker/lib/path-attribution.js');
 
 const TIERS = Object.keys(TIER_FLOORS);
 const DEFAULT_TIER = 'medium';

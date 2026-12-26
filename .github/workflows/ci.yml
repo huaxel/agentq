@@ -30,8 +30,4 @@ jobs:
         run: npm ci
 
       - name: Run quality gate
-        run: |
-          fixture_home="$(mktemp -d)"
-          trap 'rm -rf "$fixture_home"' EXIT
-          cp -R testdata/home/. "$fixture_home/"
-          AGENTQ_HOME="$fixture_home" AGENTQ_FIXTURE_HOME="$fixture_home" npm run ci
+        run: npm run ci:isolated

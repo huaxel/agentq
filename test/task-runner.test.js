@@ -39,23 +39,15 @@ test('there is exactly one task runner: npm scripts', () => {
   assert.equal(fs.existsSync(path.join(ROOT, 'GNUmakefile')), false);
 });
 
-test('package.json owns the collection entry points', () => {
-  assert.equal(pkg.scripts.collect, 'npm run collect-machine --');
-  assert.equal(pkg.scripts['collect:sync'], 'npm run collect-machine -- --tokscale --daily --sync-git');
-  assert.equal(pkg.scripts.check, 'npm run lint && npm run typecheck && bash -n pi-issue.sh pi-task.sh claude-issue.sh claude-task.sh pi-workflow.sh bin/*.sh .agents/skills/agentq/scripts/*.sh && npm test && npm run test:roam-plugin && npm run knowledge:check && npm run verify:fixtures');
-});
-
-test('package.json owns the docker and clean entry points', () => {
-  assert.equal(pkg.scripts['docker-build'], 'docker build -t sub-roi-dashboard .');
-  assert.equal(pkg.scripts['docker-up'], 'docker compose up --build -d');
-  assert.equal(pkg.scripts['docker-down'], 'docker compose down');
-  assert.match(pkg.scripts['docker-logs'], /^docker compose logs/);
-  assert.equal(pkg.scripts.clean, 'node scripts/clean-generated.js');
+test('package.json owns the gate and hands ROI commands to the ROI package', () => {
+  assert.equal(pkg.scripts.ci, 'npm run check');
+  assert.equal(pkg.scripts.refresh, 'roi-refresh');
+  assert.equal(pkg.scripts.tracker, 'roi-tracker');
 });
 
 test('every justfile recipe is a thin alias for an npm command', () => {
   const recipes = readJustfile();
-  assert.ok(recipes.size >= 10, `expected the alias recipes, saw ${recipes.size}`);
+  assert.ok(recipes.size >= 7, `expected the alias recipes, saw ${recipes.size}`);
   for (const [name, body] of recipes) {
     assert.ok(body.length > 0, `${name} has no command`);
     for (const command of body) {
@@ -70,11 +62,9 @@ test('every justfile recipe is a thin alias for an npm command', () => {
 
 test('the justfile aliases the documented workflows', () => {
   const recipes = readJustfile();
-  for (const name of ['ci', 'check', 'test', 'build', 'clean', 'collect', 'collect-sync', 'docker-up', 'docker-down']) {
+  for (const name of ['ci', 'check', 'lint', 'typecheck', 'test', 'knowledge', 'install']) {
     assert.ok(recipes.has(name), `missing justfile recipe: ${name}`);
   }
-  assert.match(recipes.get('collect').join('\n'), /npm run collect -- --tokscale --daily/);
-  assert.match(recipes.get('collect-sync').join('\n'), /--sync-git/);
 });
 
 test('the package bin map points at real entry points', () => {

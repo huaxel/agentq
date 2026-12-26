@@ -88,17 +88,3 @@ test('operator documentation states the declared Node floor', () => {
     assert.ok(text.includes(declared), `${file} must state ${declared}, matching package.json engines`);
   }
 });
-
-test('Tokscale wrapper and optional native platform packages use their exact locked versions', () => {
-  const wrapper = lock.packages['node_modules/tokscale'];
-  const cli = lock.packages['node_modules/@tokscale/cli'];
-  assert.ok(wrapper && cli);
-  assert.equal(wrapper.dependencies['@tokscale/cli'], cli.version);
-  for (const [name, version] of Object.entries(cli.optionalDependencies)) {
-    const platform = lock.packages[`node_modules/${name}`];
-    assert.ok(platform, `Missing optional Tokscale platform: ${name}`);
-    assert.equal(platform.version, version);
-    assert.equal(platform.optional, true);
-    assert.ok(platform.integrity, `Missing integrity for Tokscale platform: ${name}`);
-  }
-});

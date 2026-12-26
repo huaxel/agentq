@@ -11,7 +11,7 @@ const { selectMachines, readMachineCatalog, collectRemote } = require('../src/li
 const { fetchLiveQuota, applyLiveQuota, fetchNativeQuota, fetchNativeDaemon } = require('../src/lib/capacity-live-client.js');
 const { applyNativeQuota } = require('../src/lib/capacity-native-quota.js');
 const { unknownDaemon } = require('../src/lib/capacity-codex-daemon.js');
-const { homeConfigPath, homeDataPath } = require('../src/lib/home.js');
+const { homeConfigPath, homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 const ROOT = path.join(__dirname, '..');
 
 function readJson(file, optional = false) {
