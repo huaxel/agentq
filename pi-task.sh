@@ -183,7 +183,9 @@ trap 'rm -rf "$CAPTURE_DIR"' EXIT
 OUT_FILE="${CAPTURE_DIR}/tail"
 CAPTURE_FIFO="${CAPTURE_DIR}/pipe"
 mkfifo "$CAPTURE_FIFO"
-tail -c 65536 > "$OUT_FILE" < "$CAPTURE_FIFO" &
+# cat opens the FIFO, not tail: uutils tail reopens a FIFO on stdin by path and
+# then waits forever if tee has already finished.
+cat "$CAPTURE_FIFO" | tail -c 65536 > "$OUT_FILE" &
 capture_pid=$!
 set +e
 # The model must not see AGENTQ_RESULT: only this shell and the writer may

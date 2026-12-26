@@ -436,6 +436,32 @@ for (const [name, script] of [['pi-task.sh', PI_TASK], ['pi-workflow.sh', PI_WOR
     assert.deepEqual(fs.readFileSync(first.session), saved);
   });
 
+  // uutils `tail` (Ubuntu 26.04) reopens a FIFO on stdin by path. Once `tee` has
+  // finished there is no writer left, so that second open blocks forever.
+  test(`${name} finishes when tail reopens its stdin by path`, { skip: !fs.existsSync('/proc/self/fd') }, t => {
+    const root = tmpdir();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const repo = makeGitRepo(root);
+    const worktree = addLinkedWorktree(repo);
+    const fake = fakePi(root);
+    const realTail = execFileSync('sh', ['-c', 'command -v tail'], { encoding: 'utf8' }).trim();
+    fs.writeFileSync(path.join(fake.bin, 'tail'), `#!/bin/sh
+input="$(readlink /proc/$$/fd/0)"
+if [ -p "$input" ]; then sleep 1; exec '${realTail}' "$@" < "$input"; fi
+exec '${realTail}' "$@"
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(fake.bin, 'pi'), '#!/bin/sh\ncat >/dev/null\nexit 9\n');
+    const slot = createResultPath(root, 42, 'reopen');
+    const snapshot = taskInputForIssue(42, 'Read the fixture');
+    const proc = spawnSync('bash', [script, '42', 'test/model', '--agentq-pinned-input'], {
+      cwd: repo, input: JSON.stringify(snapshot), encoding: 'utf8', timeout: 10_000,
+      env: scriptEnv(fake, worktree, slot, { AGENTQ_INPUT_SHA256: snapshot.sha256 }),
+    });
+    assert.ifError(proc.error);
+    assert.equal(proc.status, 9, proc.stderr);
+    assert.equal(readResultFile(slot).ok, true);
+  });
+
   test(`${name} writes one valid result file and ignores hostile issue text`, (t) => {
     const root = tmpdir();
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
