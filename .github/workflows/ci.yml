@@ -30,4 +30,8 @@ jobs:
         run: npm ci
 
       - name: Run quality gate
-        run: npm run ci:isolated
+        run: |
+          # Remove with scripts/watch-hangs.sh once the pi-workflow.sh hang is fixed.
+          bash scripts/watch-hangs.sh 6 &
+          trap 'kill %1' EXIT
+          npm run ci:isolated
