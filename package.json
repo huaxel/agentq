@@ -45,8 +45,8 @@
     "ci:isolated": "fixture_home=$(mktemp -d) && trap 'rm -rf \"$fixture_home\"' EXIT && cp -R node_modules/@juanbenjumea/roi-tracker/testdata/home/. \"$fixture_home/\" && AGENTQ_HOME=\"$fixture_home\" npm run ci"
   },
   "dependencies": {
-    "@juanbenjumea/roi-tracker": "github:huaxel/roi-tracker#v0.1.0",
     "@juanbenjumea/pi-provider-usage-fetcher": "^0.3.6",
+    "@juanbenjumea/roi-tracker": "github:huaxel/roi-tracker#v0.1.1",
     "ws": "8.23.1"
   }
 }
