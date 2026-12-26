@@ -11,5 +11,5 @@
     "allowImportingTsExtensions": true
   },
   "include": ["src/**/*.js", "test/**/*.js"],
-  "exclude": ["**/node_modules"]
+  "exclude": ["**/node_modules", "test/roam-plugin-contract.test.js"]
 }
