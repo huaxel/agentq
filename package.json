@@ -36,7 +36,7 @@
     "capacity": "node bin/capacity.js",
     "gsheet": "node bin/gsheet.js",
     "update-tiers": "./bin/update-workflow-tiers.sh",
-    "test": "node --test test/",
+    "test": "env $(git rev-parse --local-env-vars | sed 's/^/-u /') node --test \"test/**/*.test.js\" \"test/**/*.test.mjs\"",
     "test:roam-plugin": "if [ -d roam-plugin/node_modules ]; then npm --prefix roam-plugin run typecheck && npm --prefix roam-plugin test && npm --prefix roam-plugin run test:page; else echo 'roam-plugin: skipped (cd roam-plugin && npm install --ignore-scripts)'; fi",
     "lint": "biome check src/ test/ bin/ scripts/ docs/*.md biome.json package.json tsconfig.json README.md justfile --no-errors-on-unmatched --files-ignore-unknown=true",
     "typecheck": "tsc --noEmit && node scripts/check-js-syntax.js",
