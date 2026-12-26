@@ -19,172 +19,46 @@
 
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
-const os = require('node:os');
 const path = require('node:path');
-const { spawnSync, spawn, execFileSync } = require('node:child_process');
-const { captureGitSnapshot } = require('./verification-evidence.js');
+const { spawn } = require('node:child_process');
 const { RESULT_FILE_ENV, createResultPath, readResultFile } = require('./result-file.js');
-const { parseCommitAuthor } = require('../queue/db-tasks.js');
 const { validateTaskJob } = require('../core/task-input.js');
 const { admit } = require('../core/admission.js');
-const { loadRunnables, harnessForModel } = require('../core/catalog.js');
 const {
   EXECUTOR_TIMEOUT_MS,
   writePidFile,
   removePidFile,
   killProcessTree,
 } = require('../queue/job-state.js');
-const { canonicalizePath } = require('../lib/paths.js');
-const { providerFor, resolveAutoModel: resolveAutoModelFor } = require('../core/auto-model.js');
 const { classifyOutcome } = require('../core/path-health.js');
-const { loadConfig } = require('../lib/model-picker.js');
+const {
+  CLAUDE_EXECUTOR,
+  CUA_FEEDBACK_EXECUTOR,
+  EXECUTABLE_HARNESSES,
+  resolveAutoModel,
+  attemptPathFor,
+  recordAttemptOutcome,
+  resolveHarness,
+  resolveExecutor,
+  executorSubject,
+} = require('./resolve-executor.js');
+const {
+  trustedWorktreeLabel,
+  isSafeBranchName,
+  sinkWorkArea,
+  commitPolicyOf,
+  resolveCommitAuthor,
+  isGitRepo,
+  resolveSetupCommand,
+  setupMarkerPath,
+  runVerify,
+  snapshotIdentity,
+  sleep,
+  prepareJobWorktree,
+} = require('./worktree.js');
 
-const ROOT = path.join(__dirname, '..', '..');
-const DEFAULT_EXECUTOR = path.join(ROOT, 'pi-task.sh');
-const CLAUDE_EXECUTOR = path.join(ROOT, 'claude-task.sh');
-const WORKFLOW_EXECUTOR = path.join(ROOT, 'pi-workflow.sh');
-const CUA_FEEDBACK_EXECUTOR = path.join(ROOT, 'src', 'runners', 'cua-feedback.js');
-// Harnesses agentq can launch. A runnable that names anything else is a
-// catalog entry without an executor: refuse it before claiming rather than
-// silently running the model on a harness it was not scored for.
-const EXECUTABLE_HARNESSES = Object.freeze(['pi', 'claude']);
 function nowIso() {
   return new Date().toISOString();
-}
-
-// Resolve the model a job will run on. Explicit models pass through; 'auto'
-// is decided by the routing core (runnables + ROI scores + quota freshness)
-// and throws when nothing is eligible, rather than falling back silently.
-function resolveAutoModel(storedModel, options = {}) {
-  if (storedModel !== 'auto') return storedModel;
-  return resolveAutoModelFor(storedModel, {
-    tier: options.tier,
-    quotaPath: options.quota,
-    threshold: options.threshold,
-    // Every documented routing input travels with the runner too: dropping
-    // one here silently routed a run against the wrong snapshot.
-    roiOutputPath: options.roiOutputPath,
-    runnablesPath: options.runnablesPath,
-    roiConfigPath: options.roiConfigPath,
-    config: options.config,
-    pathHealth: options.pathHealth,
-    trackRecords: options.trackRecords,
-  }).model;
-}
-
-/**
- * The config this run attributes against: the one that routed it.
- *
- * Same precedence as `resolvePaths` (src/core/snapshot.js), which the router
- * itself uses: an already-loaded `config`, else the option's path, else
- * `AGENTQ_ROI_CONFIG`, else the home setup merged over the method defaults.
- * Reading the ambient default regardless would attribute a run to paths from a
- * different setup than the one that routed it — the same mistake as dropping a
- * routing input, and silent for the same reason: both configs are plausible,
- * only one is this run's.
- *
- * @param {{ config?: Record<string, any>, roiConfigPath?: string }} [options]
- * @returns {Record<string, any>|null}
- */
-function attributionConfig(options = {}) {
-  if (options.config) return options.config;
-  const configPath = options.roiConfigPath ?? process.env.AGENTQ_ROI_CONFIG ?? null;
-  return loadConfig(configPath);
-}
-
-/**
- * The quota path the attempt actually ran on: the routed provider persisted
- * on the job, else the explicit model's attributed path. Null when no path
- * is known — the caller then skips the row.
- *
- * @param {{ provider?: string|null }} [job]
- * @param {string|null} [model]
- * @param {{ config?: Record<string, any>, roiConfigPath?: string }} [options]
- * @returns {string|null}
- */
-function attemptPathFor(job = {}, model = null, options = {}) {
-  if (job && typeof job.provider === 'string' && job.provider) return job.provider;
-  if (typeof model !== 'string' || !model) return null;
-  try {
-    return providerFor(model, attributionConfig(options)) || null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Write one path-outcome row per attempt through the sink, so the DB sink
- * records it and non-DB (file/remote) sinks no-op. Recording never fails
- * the job: a throw is logged to stderr and the run continues.
- */
-async function recordAttemptOutcome(sink, job, { path, model, outcome }) {
-  if (!path || typeof sink.recordPathOutcome !== 'function') return;
-  try {
-    await sink.recordPathOutcome(job, { path, model, outcome });
-  } catch (error) {
-    console.error(`job #${job?.id}: path outcome not recorded (${error instanceof Error ? error.message : String(error)})`);
-  }
-}
-
-// A missing runnables file must not break explicit pi models, so it degrades to
-// "no catalog" (default pi harness). A malformed one is a real mistake and is
-// surfaced, because silently launching a different harness is worse.
-function loadRunnablesForExecutor(options = {}) {
-  if (Array.isArray(options.runnables)) return options.runnables;
-  try {
-    return loadRunnables(options.runnablesPath);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return [];
-    throw err;
-  }
-}
-
-// Which harness runs this model. Explicit models that are not runnables (jules,
-// a custom --executor target) keep the default pi harness.
-function resolveHarness(model, options = {}) {
-  const harness = harnessForModel(loadRunnablesForExecutor(options), model);
-  if (harness === null) return 'pi';
-  if (!EXECUTABLE_HARNESSES.includes(harness)) {
-    throw new Error(
-      `Model ${model} declares harness '${harness}', which agentq cannot execute ` +
-        `(known harnesses: ${EXECUTABLE_HARNESSES.join(', ')}).`,
-    );
-  }
-  return harness;
-}
-
-function resolveExecutor(job, options = {}) {
-  // The resolved model (auto already expanded) decides the harness. Feedback
-  // and CUA stay pi-only: their executors are pi sessions, not Claude Code.
-  const model = options.model ?? job?.model ?? null;
-  const harness = resolveHarness(model, options);
-  if (options?.cua) {
-    if (job?.kind !== 'feedback') throw new Error('--cua can run feedback jobs only.');
-    if (harness === 'claude') {
-      throw new Error(`--cua runs feedback jobs on pi only; model ${model} uses the claude harness.`);
-    }
-    return CUA_FEEDBACK_EXECUTOR;
-  }
-  if (job?.kind === 'feedback' && harness === 'claude') {
-    throw new Error(
-      `Feedback jobs run on pi only; model ${model} uses the claude harness. ` +
-        'Enqueue the task with a pi-harness model.',
-    );
-  }
-  // Workflow mode: use pi-workflow.sh instead of pi-task.sh
-  if (options?.workflow || job?.workflow) {
-    if (harness === 'claude') {
-      throw new Error(`--workflow is pi-only; model ${model} uses the claude harness.`);
-    }
-    if (options?.executor) return path.resolve(options.executor);
-    return path.resolve(WORKFLOW_EXECUTOR);
-  }
-  // Explicit executor choices (CLI flag, then the job's persisted executor)
-  // keep winning; the harness only supplies the default.
-  if (options?.executor) return path.resolve(options.executor);
-  if (job?.executor) return path.resolve(job.executor);
-  if (harness === 'claude') return path.resolve(CLAUDE_EXECUTOR);
-  return path.resolve(DEFAULT_EXECUTOR);
 }
 
 /** Run a command async with a timeout, returning { stdout, stderr, exitCode, timedOut }. */
@@ -308,200 +182,6 @@ function runAsync(command, args, {
   });
 }
 
-// A managed worktree slot is `job-<task id>`. Task ids are UUIDs today, and
-// the numeric ids of the pre-SQLite queue survive on imported rows, so both
-// spellings name a slot a sibling job can own. Only those two shapes are
-// slots: scratch directories the executor creates match neither and stay
-// allowed.
-const MANAGED_SLOT_NAME = /^job-(?:\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
-
-// The executor's stdout is dominated by the pi session echoing the (untrusted)
-// issue body, so it is never parsed for metadata (that is what the
-// AGENTQ_RESULT file is for). A worktree reported in that file is still
-// untrusted input from the executor's perspective: it is trusted only if it
-// stays inside the job's own footprint:
-//   - the prepared execution dir (runCwd), or
-//   - the job's work area (log root: worktrees/, logs, db — operator-managed
-//     scratch space; sibling job worktrees live here too, and branch deletion
-//     is separately gated by jobBranchIsJobOwned() at prune time), or
-//   - a `pi-*` dir under TMPDIR (pi-task.sh standalone creates
-//     $(mktemp -d)/pi-<slug>; the pi- prefix is the documented contract).
-// Everything else — user dirs, other repos, other queues' data roots — is
-// dropped and the label falls back to runCwd. Resolve existing ancestors too,
-// so non-existent descendants compare correctly when TMPDIR contains symlinks.
-// A dangling or otherwise unresolved symlink is rejected rather than treated
-// as a lexical path inside an allowed area.
-function trustedWorktreeLabel(label, runCwd, workArea, jobId) {
-  if (typeof label !== 'string' || !path.isAbsolute(label)) return null;
-  const canonicalLabel = canonicalizePath(label);
-  if (!canonicalLabel) return null;
-  const p = path.resolve(canonicalLabel);
-  const canonical = target => {
-    if (!target) return null;
-    const resolved = canonicalizePath(target);
-    return resolved ? path.resolve(resolved) : null;
-  };
-  const eq = target => p === canonical(target);
-  const under = base => {
-    const b = canonical(base);
-    return !!b && p.startsWith(b + path.sep);
-  };
-  if (p === canonicalizePath(runCwd)) return label;
-  if (under(workArea)) {
-    // Sibling managed worktrees (worktrees/job-<id>, any depth) are the
-    // structured, GUESSABLE targets inside the shared work area that prune
-    // can act on (registered worktrees of the repo). Reject them entirely
-    // unless id is this job's own, for either id spelling. Other work-area
-    // paths stay allowed (executor-created scratch, not registered
-    // worktrees).
-    const rel = path.relative(canonical(workArea), p).split(path.sep);
-    if (rel[0] === 'worktrees' && MANAGED_SLOT_NAME.test(rel[1])
-      && jobId != null && rel[1] !== `job-${jobId}`) return null;
-    return label;
-  }
-  if (under(canonicalizePath(os.tmpdir())) && path.basename(p).startsWith('pi-')) return label;
-  return null;
-}
-
-// A branch label is persisted and later passed to `git branch -D`; reject
-// anything that is not a sane refname (no leading dash — git option injection
-// via argv — no '..'/'@{' components, no whitespace/control characters).
-function isSafeBranchName(label) {
-  return typeof label === 'string'
-    && /^[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?$/.test(label)
-    && !label.includes('..')
-    && !label.includes('@{');
-}
-
-// The job's work area: the operator-managed scratch space for job work
-// (queue root — worktrees/, logs, usage, db). OrchestratorSource and
-// SqliteSource both derive it from worktreeBase. Computed directly so
-// validation has no mkdir side effects (unlike sink.worktreePath()).
-function sinkWorkArea(sink) {
-  if (sink.worktreeBase) return path.dirname(sink.worktreeBase);
-  if (sink.statePath) return path.dirname(sink.statePath);
-  return null;
-}
-
-/**
- * The commit policy for a job, tolerant of every job shape.
- *
- * Local claims project the row through taskToJob (an object), while the
- * orchestrator returns the raw row (a JSON string, or nothing on old rows).
- * Anything unreadable falls back to today's behaviour: the agent commits.
- *
- * @param {Record<string, any>} job
- * @returns {{ commit: 'agent'|'none', author: { name: string, email: string }|null }}
- */
-function commitPolicyOf(job) {
-  let policy = job?.execution_policy;
-  if (typeof policy === 'string') {
-    try {
-      policy = JSON.parse(policy);
-    } catch {
-      policy = null;
-    }
-  }
-  if (!policy || typeof policy !== 'object') return { commit: 'agent', author: null };
-  const author = policy.author
-    && typeof policy.author.name === 'string' && policy.author.name.trim()
-    && typeof policy.author.email === 'string' && policy.author.email.trim()
-    ? { name: policy.author.name.trim(), email: policy.author.email.trim() }
-    : null;
-  return { commit: policy.commit === 'none' ? 'none' : 'agent', author };
-}
-
-/**
- * Resolve the git identity the agent commits under, in order:
- *
- * 1. The task's own author.
- * 2. The target repo's `agentq.commitAuthor` git config, in `Name <email>`
- *    form, so an owner sets a noreply identity once per repo with plain git
- *    config.
- * 3. Nothing: the repo's normal identity, as today.
- *
- * A key that is SET but malformed is fatal. The owner set it to keep their
- * normal identity off agent commits, so silently falling back to that identity
- * would defeat it. An unset key (git exits 1) means "no override".
- *
- * @param {{ name: string, email: string }|null} taskAuthor
- * @param {string|null|undefined} repoPath
- * @returns {{ name: string, email: string }|null}
- */
-function resolveCommitAuthor(taskAuthor, repoPath) {
-  if (taskAuthor) return taskAuthor;
-  if (typeof repoPath !== 'string' || !repoPath) return null;
-  let raw;
-  try {
-    raw = execFileSync('git', ['-C', repoPath, 'config', '--get', 'agentq.commitAuthor'], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
-    }).trim();
-  } catch {
-    return null;
-  }
-  if (!raw) return null;
-  try {
-    return parseCommitAuthor(raw);
-  } catch {
-    throw new Error(`Invalid agentq.commitAuthor in ${repoPath}: expected \`Name <email>\`; refusing to run under the repo's default identity.`);
-  }
-}
-
-function isGitRepo(repo) {
-  try {
-    execFileSync('git', ['-C', repo, 'rev-parse', '--is-inside-work-tree'], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The one-off command that prepares a fresh job worktree, in order:
- *
- * 1. `agentq run --setup "CMD"`;
- * 2. the target repo's `agentq.setup` git config, so an owner sets `npm ci`
- *    once per repo with plain git config.
- *
- * Nothing is ever read from a file inside the repo: a repo's content must
- * not be able to make agentq run a command, and only the machine owner can
- * set local git config. An unset key (git exits 1) means "no setup".
- *
- * @param {Record<string, any>} [options] CLI-style options (`setup`)
- * @param {string|null|undefined} repoPath
- * @returns {string|null} the setup command, or null when none is configured
- */
-function resolveSetupCommand(options = {}, repoPath) {
-  if (typeof options.setup === 'string' && options.setup.trim() !== '') return options.setup;
-  if (typeof repoPath !== 'string' || !repoPath) return null;
-  let raw;
-  try {
-    raw = execFileSync('git', ['-C', repoPath, 'config', '--get', 'agentq.setup'], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
-    }).trim();
-  } catch {
-    return null;
-  }
-  return raw || null;
-}
-
-/**
- * Where a worktree records that its setup succeeded: inside the worktree's own
- * git dir, so the marker never shows up as a change in the tree (the same place
- * the pi session transcript lives).
- *
- * @param {string} worktree
- * @returns {string}
- */
-function setupMarkerPath(worktree) {
-  const gitDir = execFileSync('git', ['-C', worktree, 'rev-parse', '--absolute-git-dir'], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
-  }).trim();
-  return path.join(gitDir, 'agentq-setup.done');
-}
-
 // The setup step shares verify's bound: dependency installs are the slow case.
 const SETUP_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -542,81 +222,6 @@ async function runWorktreeSetup({ sink, job, logPath, cwd, command, env, sandbox
     );
   }
   return { command, exit_code: exitCode };
-}
-
-function runVerify(command, cwd) {
-  const result = spawnSync(command, [], {
-    cwd,
-    encoding: 'utf8',
-    shell: true,
-    timeout: 30 * 60 * 1000,
-  });
-  const output = `${result.stdout || ''}${result.stderr ? `\n${result.stderr}` : ''}`;
-  return { passed: result.status === 0, exitCode: result.status ?? 1, output };
-}
-
-// The identity captures are bounded by wall clock, so a loaded machine can miss
-// the default budget on work that would otherwise be identical. That reads as
-// "identity unavailable", which silently downgrades a passed verification to
-// `unverified` — the failure mode looks like a model problem, not a busy host.
-// Retry once with a wider budget: the digest comparison is untouched, so a
-// retry can turn an unknown into an answer, never a mismatch into a pass.
-//
-// Accepted cost: on a stalled host the `before` capture can now sample up to 17s
-// after the executor exits instead of 2s, so a process orphaned by a clean exit
-// has a wider window in which to write before the baseline is taken. That window
-// only opens when the first capture already timed out, which needs a host slow
-// enough that a surviving writer is the smaller problem.
-const SNAPSHOT_RETRY_MAX_MS = 15_000;
-
-function snapshotIdentity(worktree, capture = captureGitSnapshot) {
-  const first = capture(worktree);
-  if (first.available || first.reason !== 'snapshot-timeout') return first;
-  return capture(worktree, { maxMs: SNAPSHOT_RETRY_MAX_MS });
-}
-
-function sleep(ms) {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-// The sink owns paths so each source can point at its own local worktree/log
-// directory while reusing this runner.
-function prepareJobWorktree(sink, job) {
-  if (!isGitRepo(job.repo_path)) return job.repo_path;
-  const branch = `agentq/job-${job.id}`;
-  const worktree = sink.worktreePath(job.id);
-  if (fs.existsSync(worktree)) return worktree;
-  fs.mkdirSync(path.dirname(worktree), { recursive: true });
-  const result = spawnSync('git', ['-C', job.repo_path, 'worktree', 'add', '-B', branch, worktree, job.base_branch], {
-    encoding: 'utf8',
-    timeout: 30_000,
-  });
-  if (result.status !== 0) {
-    const detail = (result.stderr || result.stdout || 'unknown git worktree error').trim();
-    throw new Error(`Failed to create isolated worktree for job #${job.id}: ${detail}`);
-  }
-  return worktree;
-  // Note: worktree/branch are not persisted here; the completion result records
-  // them (the managed checkout, or the executor's result file for a standalone
-  // checkout).
-}
-
-/**
- * The executor's first positional argument.
- *
- * A GitHub task keeps its issue number (the documented standalone contract);
- * a spec task has none, so it passes its own id and the executor names the
- * worktree from the pinned title.
- *
- * @param {Record<string, any>} job
- * @param {Record<string, any>|null} [input] the validated pinned input
- * @returns {string}
- */
-function executorSubject(job, input = job.task_input ?? null) {
-  if (input && input.source === 'github') return String(input.ref);
-  if (input) return String(job.id);
-  return String(job.issue_number);
 }
 
 async function executeJob(job, options, source, { preclaimedModel = null } = {}) {

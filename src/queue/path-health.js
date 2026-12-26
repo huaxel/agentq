@@ -19,18 +19,10 @@ const fs = require('node:fs');
 
 const { pathHealth } = require('../core/path-health.js');
 const { getPathOutcomes } = require('./db.js');
+const { isMissingTable } = require('./db-helpers.js');
 
 /** Warn once per process: a DB read failure must not break routing. */
 let warned = false;
-
-/**
- * @param {unknown} error
- * @returns {boolean} true for a database that predates the table (no data, not a fault).
- */
-function isMissingTable(error) {
-  const message = error instanceof Error ? error.message : String(error ?? '');
-  return /no such table/i.test(message);
-}
 
 /**
  * @param {string} message

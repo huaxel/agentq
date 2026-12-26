@@ -25,7 +25,6 @@ const {
   DEFAULT_DISPATCH_MAX,
   MAX_LOG_TAIL_BYTES,
 } = require('../src/interfaces/mcp/dispatch.js');
-const { createMcpServer } = require('../src/interfaces/mcp/protocol.js');
 const { openDb, initSchema, createTask, getTask } = require('../src/queue/db.js');
 const { snapshotForIssue } = require('./helpers/pinned-issue.js');
 

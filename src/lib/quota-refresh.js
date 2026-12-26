@@ -74,6 +74,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
+const { pidAlive } = require('./pid-alive.js');
 
 const ROOT = path.join(__dirname, '..', '..');
 /** The shipped collector writes this path; a custom quota path is refused. */
@@ -154,27 +155,6 @@ function isStale(quotaPath, maxAgeMs, nowMs) {
   if (!quota) return true;
   const observedMs = newestObservationMs(quota);
   return observedMs === null || nowMs - observedMs > maxAgeMs;
-}
-
-/**
- * True if `pid` names a live process. EPERM means alive but owned by another
- * user; ESRCH (or anything else) means gone.
- *
- * Pid liveness is SINGLE-HOST: a `data/` directory shared between hosts or
- * containers (e.g. a network mount) is not supported, because a pid from
- * another machine cannot be checked here.
- *
- * @param {number} pid
- * @returns {boolean}
- */
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
 }
 
 /**
@@ -871,7 +851,6 @@ module.exports = {
   inspectLock,
   linkLock,
   sameOwner,
-  pidAlive,
   breakerDirFor,
   readBreakerOwner,
   inspectBreaker,

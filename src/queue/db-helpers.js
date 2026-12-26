@@ -40,4 +40,15 @@ function isSqliteBusy(error) {
   return /SQLITE_BUSY|database is locked/i.test(String(error.message || ''));
 }
 
-module.exports = { nowIso, uuidv4, json, parseJson, isSqliteBusy };
+/**
+ * True for a database written before a table existed: that is no data, not a
+ * fault.
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isMissingTable(error) {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /no such table/i.test(message);
+}
+
+module.exports = { nowIso, uuidv4, json, parseJson, isSqliteBusy, isMissingTable };

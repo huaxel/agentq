@@ -26,9 +26,9 @@ const {
   releaseBreakerDir,
   tryAcquireLock,
   shouldBreakLock,
-  pidAlive,
   defaultQuotaPath,
 } = require('../src/lib/quota-refresh.js');
+const { pidAlive } = require('../src/lib/pid-alive.js');
 const { spawn, spawnSync } = require('node:child_process');
 
 const HOUR = 3600 * 1000;

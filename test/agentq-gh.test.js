@@ -4,7 +4,6 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
-const { execFileSync } = require('node:child_process');
 
 const { listRepos, listIssues, listPrs, listMilestones, groupIssuesByMilestone, resolveLocalPath, matchReposToLocal } = require('../src/runners/gh.js');
 

@@ -96,11 +96,7 @@ function fetchIssueInputAsync(repo, number) {
   });
 }
 
-function issueInputFromPrompt(prompt, number) {
-  try { return validateIssueInput(JSON.parse(prompt), number); } catch { return null; }
-}
-
 module.exports = {
   TYPE, MAX_INPUT_BYTES, createIssueInput, fetchIssueInput, fetchIssueInputAsync, validateIssueInput,
-  issueInputFromPrompt, digestPayload,
+  digestPayload,
 };

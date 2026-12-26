@@ -11,7 +11,8 @@
 #   ./resolve-model.sh big       # (e.g. openai-codex/gpt-5.6-luna)
 #   ./resolve-model.sh           # → resolve 'medium' by default
 #
-# Concrete outputs depend on live data: config/runnables.json (model -> quota
+# Concrete outputs depend on live data in the agentq home (AGENTQ_HOME, default
+# ${XDG_CONFIG_HOME:-~/.config}/agentq): config/runnables.json (model -> quota
 # path), data/roi-output.json (intelligence/cost) and data/quota.json (freshness).
 # Unknown or stale quota is never treated as available.
 #
@@ -31,24 +32,5 @@ fi
 TIER="${1:-medium}"
 THRESHOLD="${AGENTQ_MODEL_THRESHOLD:-85}"
 
-# Check if quota data exists
-if [ ! -f "$ROOT/data/quota.json" ]; then
-  echo "ERROR: No quota data found. Run 'npm run collect-quota' first." >&2
-  exit 1
-fi
-
-result=$(node "$QUOTA_RESOLVER" --tier "$TIER" --threshold "$THRESHOLD" --json 2>/dev/null) || {
-  echo "ERROR: Failed to resolve tier '$TIER'" >&2
-  echo "  Check that quota.json has data and the tier name is valid (small/medium/big)." >&2
-  exit 1
-}
-
-model=$(echo "$result" | jq -r '.model // empty')
-
-if [ -z "$model" ]; then
-  echo "ERROR: No model available for auto routing (tier '$TIER')" >&2
-  echo "  Every runnable may be saturated, unscored, or have stale quota. Try a different tier or lower threshold." >&2
-  exit 1
-fi
-
-echo "$model"
+# Plain mode prints the bare model id, or exits 1 with the reasons on stderr.
+exec node "$QUOTA_RESOLVER" --tier "$TIER" --threshold "$THRESHOLD"

@@ -42,9 +42,9 @@ const { refreshQuotaIfStale } = require('../src/lib/quota-refresh.js');
 // node:sqlite and the task store load on first use, not at startup: on Node 22
 // requiring node:sqlite prints an ExperimentalWarning, which `--help` (and any
 // session that never touches the queue) has no reason to emit.
-/** @returns {typeof import('../src/queue/db-tasks.js')} */
+/** @returns {typeof import('../src/queue/db.js')} */
 function taskStore() {
-  return require('../src/queue/db-tasks.js');
+  return require('../src/queue/db.js');
 }
 
 /** Path-health composition loads the queue (node:sqlite), so it is lazy too. */

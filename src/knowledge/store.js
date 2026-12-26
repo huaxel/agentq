@@ -81,10 +81,6 @@ function ofKind(store, kind) {
   return [...store.artifacts.values()].filter((a) => a.kind === kind);
 }
 
-function getArtifact(store, id) {
-  return store.artifacts.get(id) || null;
-}
-
 /** source or artifact id -> artifact ids that depend on it. */
 function sourceMap(store) {
   const out = new Map();
@@ -136,7 +132,6 @@ function writeIndex(store, target) {
 
 module.exports = {
   KIND_DIRS,
-  getArtifact,
   isArtifactId,
   loadEvalCases,
   loadStore,

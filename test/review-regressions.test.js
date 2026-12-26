@@ -5,7 +5,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const http = require('node:http');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { executeJob, trustedWorktreeLabel, isSafeBranchName } = require('../src/runners/execute.js');
@@ -370,7 +369,7 @@ test('recover leaves an orchestrator worker claim alone, even with an expired le
   assert.equal(stored.claim_token, 'tok');
 });
 
-test('trustedWorktreeLabel and isSafeBranchName reject hostile values', t => {
+test('trustedWorktreeLabel and isSafeBranchName reject hostile values', () => {
   const runCwd = '/data/repo-wt';
   const workArea = '/data/agentq'; // log root containing worktrees/, logs, db
   // The job's own footprint: run dir, own managed worktree, other work-area

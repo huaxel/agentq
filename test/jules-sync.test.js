@@ -7,9 +7,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { openDb, initSchema, createTask, getTask,
+const { openDb, initSchema, createTask,
   storeJulesSession, updateJulesSession, getJulesSession,
-  getJulesSessionByTask, listJulesSessions, findInflightJulesSessions,
+  getJulesSessionByTask, findInflightJulesSessions,
   createTaskEvent, listTaskEvents,
 } = require('../src/queue/db.js');
 const {
@@ -234,7 +234,6 @@ test('startJulesSession with existing session does not create a second cloud ses
   process.env.JULES_API_KEY = 'test-key';
   const originalFetch = global.fetch;
   let createSessionCallCount = 0;
-  let getSessionCallCount = 0;
 
   global.fetch = async (url, options = {}) => {
     const method = options.method || 'GET';
@@ -247,7 +246,6 @@ test('startJulesSession with existing session does not create a second cloud ses
       };
     }
     if (url.includes('/sessions/')) {
-      getSessionCallCount++;
       return {
         ok: true,
         status: 200,

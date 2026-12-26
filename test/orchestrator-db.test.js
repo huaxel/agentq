@@ -6,7 +6,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 const { openDb, initSchema, createTask: createRawTask, claimNextTask, completeTask,
   failTask, getTask, listTasks, countByStatus, listTaskEvents,
@@ -15,7 +14,6 @@ const { openDb, initSchema, createTask: createRawTask, claimNextTask, completeTa
   releaseLeasesForTask, getActiveLeases,
   getUsageByTask, getTotalUsage, recoverExpiredTasks, hasExpiredTasks, migrateAgentqLog,
   claimTaskById, requeueTask, retryTask, recoverTask, resolveTaskId,
-  approveTask, rejectTask, listPendingApprovals,
   blockingDependencies, listDispatchClaims,
   getProviderUtilization,
   listUtilization,
@@ -41,24 +39,6 @@ function makeDb() {
 
 function closeDb({ db }) {
   db.close();
-}
-
-function run(args, env = {}, opts = {}) {
-  try {
-    const stdout = execFileSync(process.execPath, [path.join(__dirname, '..', 'src', 'orchestrator.js'), ...args], {
-      encoding: 'utf8',
-      env: { ...process.env, ...env },
-      timeout: 30_000,
-      ...opts,
-    });
-    return { exitCode: 0, stdout, stderr: '' };
-  } catch (err) {
-    return {
-      exitCode: err.status ?? 1,
-      stdout: err.stdout || '',
-      stderr: err.stderr || '',
-    };
-  }
 }
 
 // --- Task CRUD ---

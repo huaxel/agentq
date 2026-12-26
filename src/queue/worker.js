@@ -14,8 +14,6 @@
  *     { claimToken: task.claim_token });
  */
 
-const { URL } = require('node:url');
-
 // The claim proof is issued once, in the successful claim response body, and is
 // sent back in two different places. A result report carries it in this request
 // header, because a report body is persisted as the task's result and copied

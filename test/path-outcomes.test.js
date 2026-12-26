@@ -11,9 +11,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { DatabaseSync } = require('node:sqlite');
 
-const dbTasks = require('../src/queue/db-tasks.js');
 const dbModule = require('../src/queue/db.js');
 const { runOnce, runJobWithRetries } = require('../src/runners/execute.js');
 const { loadPathHealth, loadPathHealthFile } = require('../src/queue/path-health.js');
@@ -109,9 +107,9 @@ test('recorded rows read back in window order; old rows are out of window', () =
     db.prepare(
       'INSERT INTO path_outcomes (path, model, task_id, outcome, created_at) VALUES (?, ?, ?, ?, ?)',
     ).run('mistral', 'm', 't0', 'timeout', staleAt);
-    dbTasks.recordPathOutcome(db, { path: 'mistral', model: 'm', taskId: 't1', outcome: 'timeout' });
-    dbTasks.recordPathOutcome(db, { path: 'codex', model: 'c', taskId: 't2', outcome: 'ok' });
-    const rows = dbTasks.getPathOutcomes(db);
+    dbModule.recordPathOutcome(db, { path: 'mistral', model: 'm', taskId: 't1', outcome: 'timeout' });
+    dbModule.recordPathOutcome(db, { path: 'codex', model: 'c', taskId: 't2', outcome: 'ok' });
+    const rows = dbModule.getPathOutcomes(db);
     assert.equal(rows.length, 2, 'the stale row is outside the 1h window');
     assert.deepEqual(rows.map((row) => row.path), ['mistral', 'codex']);
     assert.ok(rows.every((row) => typeof row.created_at === 'string'));
@@ -132,7 +130,7 @@ test('insert prunes rows older than 7 days', () => {
     );
     insert.run('mistral', 'm', 'old', 'timeout', old);
     insert.run('mistral', 'm', 'recent', 'timeout', recent);
-    dbTasks.recordPathOutcome(db, { path: 'mistral', model: 'm', taskId: 'new', outcome: 'ok' });
+    dbModule.recordPathOutcome(db, { path: 'mistral', model: 'm', taskId: 'new', outcome: 'ok' });
     const remaining = db.prepare('SELECT task_id FROM path_outcomes ORDER BY created_at').all()
       .map((row) => row.task_id);
     assert.deepEqual(remaining, ['recent', 'new']);
@@ -146,8 +144,8 @@ test('recording validates its inputs', () => {
   const root = tmpdir();
   const { db } = openFreshDb(root);
   try {
-    assert.throws(() => dbTasks.recordPathOutcome(db, { path: '', outcome: 'ok' }), /requires a path/);
-    assert.throws(() => dbTasks.recordPathOutcome(db, { path: 'p', outcome: 'exploded' }), /unknown outcome/);
+    assert.throws(() => dbModule.recordPathOutcome(db, { path: '', outcome: 'ok' }), /requires a path/);
+    assert.throws(() => dbModule.recordPathOutcome(db, { path: 'p', outcome: 'exploded' }), /unknown outcome/);
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -195,7 +193,7 @@ test('the shared loader honours AGENTQ_PATH_HEALTH=0', () => {
   const root = tmpdir();
   const { db } = openFreshDb(root);
   try {
-    dbTasks.recordPathOutcome(db, { path: 'mistral', outcome: 'timeout' });
+    dbModule.recordPathOutcome(db, { path: 'mistral', outcome: 'timeout' });
     assert.ok(loadPathHealth(db));
     assert.equal(loadPathHealth(db, { env: { AGENTQ_PATH_HEALTH: '0' } }), undefined);
   } finally {
@@ -246,7 +244,7 @@ async function runAttempt(t, outcome, { executorBody, options = {}, gitRepo = fa
   const executor = makeExecutor(root, executorBody);
   const result = await runOnce(job, { executor, ...options }, source);
   assert.equal(result.id, enqueued.id);
-  const rows = dbTasks.getPathOutcomes(source.db);
+  const rows = dbModule.getPathOutcomes(source.db);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].path, outcome.path);
   assert.equal(rows[0].outcome, outcome.outcome);
@@ -271,7 +269,7 @@ async function runAttemptWithoutProvider(t, model) {
   const executor = makeExecutor(root, '#!/usr/bin/env bash\nexit 0\n');
   const result = await runOnce({ ...claimed, provider: null }, { executor }, source);
   assert.equal(result.status, 'succeeded');
-  return dbTasks.getPathOutcomes(source.db);
+  return dbModule.getPathOutcomes(source.db);
 }
 
 test('an exit-0 attempt records ok', async (t) => {
@@ -344,7 +342,7 @@ test('an unattributable path skips the row instead of failing the job', async (t
   };
   const result = await runOnce(job, { executor }, { sink: fakeSink });
   assert.equal(result.status, 'succeeded');
-  assert.deepEqual(dbTasks.getPathOutcomes(source.db), []);
+  assert.deepEqual(dbModule.getPathOutcomes(source.db), []);
 });
 
 // A job with no provider still ran somewhere: the attempt books the path the
@@ -495,7 +493,7 @@ sleep 30
     source,
   );
   assert.equal(result.status, 'succeeded');
-  const rows = dbTasks.getPathOutcomes(source.db).map((row) => [row.path, row.outcome]);
+  const rows = dbModule.getPathOutcomes(source.db).map((row) => [row.path, row.outcome]);
   assert.deepEqual(rows, [['codex', 'timeout'], ['codex', 'ok']]);
   assert.equal(dbModule.getTask(source.db, claimed.id).provider, 'codex');
 });
@@ -591,7 +589,7 @@ function runCli(args, env = {}) {
 
 function seedTimeouts(db, count = 3) {
   for (let i = 0; i < count; i++) {
-    dbTasks.recordPathOutcome(db, { path: 'mistral', model: CHEAP_MODEL, taskId: `t${i}`, outcome: 'timeout' });
+    dbModule.recordPathOutcome(db, { path: 'mistral', model: CHEAP_MODEL, taskId: `t${i}`, outcome: 'timeout' });
   }
 }
 
@@ -642,7 +640,7 @@ test('pick with AGENTQ_PATH_HEALTH=0 ignores recorded failures', () => {
 
 test('recoverExpiredTasks writes a lost row for every recovered task with a provider', () => {
   const root = tmpdir();
-  const { db, dbPath } = openFreshDb(root);
+  const { db } = openFreshDb(root);
   try {
     const first = dbModule.createTask(db, { kind: 'prompt', prompt: 'hangs', provider: 'mistral', model: CHEAP_MODEL });
     const second = dbModule.createTask(db, { kind: 'prompt', prompt: 'dies', provider: 'codex', model: STRONG_MODEL });
@@ -683,7 +681,7 @@ test('recoverExpiredTasks writes no lost row without a provider', () => {
     `).run(task.id);
     const result = dbModule.recoverExpiredTasks(db, 60);
     assert.equal(result.recovered, 1);
-    assert.deepEqual(dbTasks.getPathOutcomes(db), []);
+    assert.deepEqual(dbModule.getPathOutcomes(db), []);
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -703,7 +701,7 @@ test('recoverExpiredTasks writes nothing when no task is recovered', () => {
     `).run(new Date().toISOString(), task.id);
     const result = dbModule.recoverExpiredTasks(db, 60);
     assert.equal(result.recovered, 0);
-    assert.deepEqual(dbTasks.getPathOutcomes(db), []);
+    assert.deepEqual(dbModule.getPathOutcomes(db), []);
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

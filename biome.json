@@ -21,7 +21,8 @@
 				"noUselessContinue": "off"
 			},
 			"correctness": {
-				"noUnusedVariables": "off",
+				"noUndeclaredVariables": "error",
+				"noUnusedVariables": "error",
 				"noUnusedFunctionParameters": "off"
 			}
 		}

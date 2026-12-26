@@ -20,26 +20,17 @@
  *   AGENTQ_STOP_WHEN         optional stop condition forwarded to the prompt
  *   JULES_POLL_INTERVAL_MS   polling interval (default: 10000)
  *   JULES_TIMEOUT_MS         polling timeout (default: 30min)
- *   ORCHESTRATOR_DB          orchestrator DB path (default: data/orchestrator.sqlite)
+ *   ORCHESTRATOR_DB          orchestrator DB path (default: <home>/data/orchestrator.sqlite)
  */
 
 const { execFileSync } = require('node:child_process');
 const { listSources, createSession, getSession } = require('../lib/jules-api.js');
-const { pollJulesSession, extractSessionId } = require('../queue/jules-sync.js');
+const { extractSessionId } = require('../queue/jules-sync.js');
 const { readPinnedTaskInput } = require('../core/task-input.js');
+const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 
 const POLL_INTERVAL_MS = Number(process.env.JULES_POLL_INTERVAL_MS) || 10000;
 const TIMEOUT_MS = Number(process.env.JULES_TIMEOUT_MS) || 30 * 60 * 1000;
-
-function sleepSync(ms) {
-  if (ms <= 0) return;
-  try {
-    const buf = new Int32Array(new SharedArrayBuffer(4));
-    Atomics.wait(buf, 0, 0, ms);
-  } catch {
-    execFileSync('sleep', [String(Math.ceil(ms / 1000))], { stdio: 'ignore' });
-  }
-}
 
 function detectOwnerRepo() {
   try {
@@ -129,7 +120,6 @@ function currentWorktreeRoot() {
 }
 
 function getDb() {
-  const path = require('node:path');
   const { openDb, initSchema } = require('../queue/db.js');
   const dbPath = process.env.ORCHESTRATOR_DB || homeDataPath('orchestrator.sqlite');
   const db = openDb(dbPath);
@@ -246,6 +236,7 @@ module.exports = {
   prBranchFromUrl,
   switchWorktreeToBranch,
   simplePoll,
+  getDb,
 };
 
 if (require.main === module) {

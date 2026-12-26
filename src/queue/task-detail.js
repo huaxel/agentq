@@ -21,14 +21,8 @@ const { DatabaseSync } = require('node:sqlite');
 
 const { assertQueueDbPath, taskToJob } = require('./sources.js');
 const { getTask, listReviews, listTaskEvents, resolveTaskId } = require('./db.js');
-const { parseJson } = require('./db-helpers.js');
+const { isMissingTable, parseJson } = require('./db-helpers.js');
 const { storedTier } = require('../core/auto-model.js');
-
-/** A database written before a table existed has none of that table's rows. */
-function isMissingTable(error) {
-  const message = error instanceof Error ? error.message : String(error ?? '');
-  return /no such table/i.test(message);
-}
 
 /**
  * Open an existing queue file for reading only.

@@ -9,8 +9,8 @@ for the best eligible runnable; there is no hard-coded candidate ladder.
 | Input | File | Role |
 |---|---|---|
 | Runnable universe | `config/runnables.json` | model id → quota path + harness |
-| ROI scores | `data/roi-output.json` | `genIntel` (intelligence) and `mtok` (cost per Mtok) |
-| Quota freshness | `data/quota.json` | per-path windows, `updatedAt`, `resetsAt` |
+| ROI scores | `<home>/data/roi-output.json` | `genIntel` (intelligence) and `mtok` (cost per Mtok) |
+| Quota freshness | `<home>/data/quota.json` | per-path windows, `updatedAt`, `resetsAt` |
 
 ## Ranking
 
@@ -57,7 +57,7 @@ npm run collect-quota
 resolve keeps its existing value, the warning names the tier and the resolver's
 message, and the script exits non-zero. There are no hard-coded fallbacks.
 
-`config/runnables.json` and `data/roi-output.json` are the authoritative
+`<home>/config/runnables.json` and `<home>/data/roi-output.json` are the authoritative
 routing inputs; this document describes the policy, not a mirror of the data.
 
 ## Subagent roles

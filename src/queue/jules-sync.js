@@ -222,7 +222,6 @@ async function pollJulesSession(db, taskId, sessionId, opts = {}) {
 
       // Log state transition
       if (stateChanged) {
-        const taskStatus = STATE_MAP[state] || 'running';
         dbModule.createTaskEvent(db, taskId, 'jules-state-change', {
           from: lastState,
           to: state,

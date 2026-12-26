@@ -47,7 +47,7 @@ test('a running state without a live PID still requires explicit recovery before
 });
 
 test('CLI requeue fails on a held write lock without changing even a pending job', async t => {
-  const { root, source, first } = await fixture(t);
+  const { source, first } = await fixture(t);
   // A failed attempt makes the job requeueable.
   const job = await source.claimNext();
   await source.sink.finish(job, { status: 'failed', exit: 7 });

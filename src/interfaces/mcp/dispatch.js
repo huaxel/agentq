@@ -38,6 +38,7 @@ const { admit } = require('../../core/admission.js');
 const { rank } = require('../../core/routing.js');
 const { storedTier } = require('../../core/auto-model.js');
 const { modelChosenEvent, optionRoles } = require('../../lib/model-choice.js');
+const { pidAlive } = require('../../lib/pid-alive.js');
 const {
   TIERS,
   assertKnownArgs,
@@ -156,22 +157,6 @@ function isDispatchClaim(claimedBy, hostname = os.hostname()) {
  */
 function dispatchWorkerId({ hostname = os.hostname(), pid = process.pid } = {}) {
   return `${dispatchClaimPrefix(hostname)}${pid}`;
-}
-
-/**
- * True if `pid` names a live process (EPERM means alive but owned by another
- * user). Same liveness rule the CLI's local worker recovery uses.
- * @param {number} pid
- * @returns {boolean}
- */
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
 }
 
 /**
@@ -758,7 +743,6 @@ module.exports = {
   dispatchClaimPrefix,
   isDispatchClaim,
   appendDispatchLog,
-  pidAlive,
   readLogTail,
   summarizeRejections,
   openDispatchLog,

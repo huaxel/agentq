@@ -255,7 +255,7 @@ test('verify passes after a setup that created ignored files', async t => {
   assert.equal(stored.verification.command, 'test -f node_modules/setup-done');
 });
 
-test('dispatch_task rejects a setup argument', async t => {
+test('dispatch_task rejects a setup argument', async () => {
   const noop = () => {};
   const tools = buildDispatchTools({
     getTask: noop,

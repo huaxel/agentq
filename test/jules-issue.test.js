@@ -6,7 +6,10 @@ const assert = require('node:assert/strict');
 
 process.env.JULES_API_KEY = 'test-key';
 
-const { buildPrompt, sessionId, findSource } = require('../src/runners/jules-issue.js');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { buildPrompt, sessionId, findSource, getDb } = require('../src/runners/jules-issue.js');
 
 let originalFetch;
 let lastResponse = {};
@@ -62,6 +65,23 @@ test('findSource returns the matching source name', async () => {
 test('findSource throws when no source matches', async () => {
   reset({ sources: [{ name: 'sources/github/other/repo', id: 'github/other/repo' }] });
   await assert.rejects(async () => findSource('acme/widget'), /No Jules source found/);
+});
+
+test('getDb opens the queue in AGENTQ_HOME when ORCHESTRATOR_DB is unset', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentq-jules-home-'));
+  const saved = { AGENTQ_HOME: process.env.AGENTQ_HOME, ORCHESTRATOR_DB: process.env.ORCHESTRATOR_DB };
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(home, 'data'));
+  process.env.AGENTQ_HOME = home;
+  delete process.env.ORCHESTRATOR_DB;
+  getDb().close();
+  assert.ok(fs.existsSync(path.join(home, 'data', 'orchestrator.sqlite')));
 });
 
 // Note: pollForPullRequest is exercised via the real executor in integration tests;

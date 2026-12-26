@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { openDb, initSchema, createTask, claimNextTask, claimTaskById, completeTask,
-  failTask, setRateLimit, getRateLimits, getActiveLeases,
+  setRateLimit, getActiveLeases,
   leaseResource, approveTask, rejectTask, requeueTask, pruneCompletedTasks,
   getTask, listPendingApprovals, getProviderUtilization, } = require('../src/queue/db.js');
 
@@ -229,7 +229,7 @@ test('claimNextTask acquires rate-limit leases when task has a provider', () => 
   try {
     setRateLimit(db, { provider: 'test-provider', metric: 'concurrent', limit_val: 5 });
 
-    const task = createTask(db, {
+    createTask(db, {
       kind: 'prompt',
       prompt: 'needs provider',
       provider: 'test-provider',
@@ -279,7 +279,7 @@ test('claimNextTask acquires all rate-limit metrics for a provider', () => {
     setRateLimit(db, { provider: 'multi-limit', metric: 'concurrent', limit_val: 5 });
     setRateLimit(db, { provider: 'multi-limit', metric: 'tpm', limit_val: 1000000 });
 
-    const task = createTask(db, {
+    createTask(db, {
       kind: 'prompt',
       prompt: 'multi-limit task',
       provider: 'multi-limit',
@@ -344,10 +344,10 @@ test('distinct model-specific rate limits are preserved and enforced per-model',
     setRateLimit(db, { provider: 'p-multi', metric: 'concurrent', model: 'model-b', limit_val: 2 });
 
     const tA1 = createTask(db, { kind: 'prompt', prompt: 'a1', provider: 'p-multi', model: 'model-a' });
-    const tA2 = createTask(db, { kind: 'prompt', prompt: 'a2', provider: 'p-multi', model: 'model-a' });
+    createTask(db, { kind: 'prompt', prompt: 'a2', provider: 'p-multi', model: 'model-a' });
     const tB1 = createTask(db, { kind: 'prompt', prompt: 'b1', provider: 'p-multi', model: 'model-b' });
     const tB2 = createTask(db, { kind: 'prompt', prompt: 'b2', provider: 'p-multi', model: 'model-b' });
-    const tB3 = createTask(db, { kind: 'prompt', prompt: 'b3', provider: 'p-multi', model: 'model-b' });
+    createTask(db, { kind: 'prompt', prompt: 'b3', provider: 'p-multi', model: 'model-b' });
 
     const cA1 = claimNextTask(db, 'w-1', {});
     assert.ok(cA1 && cA1.id === tA1.id, 'A1 should be claimed');
@@ -379,9 +379,9 @@ test('applicable global plus model limits are jointly enforced', () => {
 
     const tA1 = createTask(db, { kind: 'prompt', prompt: 'a1', provider: 'p-joint', model: 'model-a' });
     const tA2 = createTask(db, { kind: 'prompt', prompt: 'a2', provider: 'p-joint', model: 'model-a' });
-    const tA3 = createTask(db, { kind: 'prompt', prompt: 'a3', provider: 'p-joint', model: 'model-a' });
+    createTask(db, { kind: 'prompt', prompt: 'a3', provider: 'p-joint', model: 'model-a' });
     const tB1 = createTask(db, { kind: 'prompt', prompt: 'b1', provider: 'p-joint', model: 'model-b' });
-    const tB2 = createTask(db, { kind: 'prompt', prompt: 'b2', provider: 'p-joint', model: 'model-b' });
+    createTask(db, { kind: 'prompt', prompt: 'b2', provider: 'p-joint', model: 'model-b' });
 
     // Claim A1: uses 1 global, 1 model-a
     const cA1 = claimNextTask(db, 'w-1', {});

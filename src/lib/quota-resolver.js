@@ -30,7 +30,7 @@ const { rank } = require('../core/routing.js');
 const { normalizeTier, noModelError, TIERS } = require('../core/auto-model.js');
 const { degradedMarkers } = require('../core/routing.js');
 const { attributePath } = require('@juanbenjumea/roi-tracker/lib/path-attribution.js');
-const { loadConfig } = require('./model-picker.js');
+const { loadConfigFor } = require('./model-picker.js');
 
 
 /**

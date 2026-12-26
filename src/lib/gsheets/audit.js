@@ -45,11 +45,6 @@ function tabExtents(values) {
   return { rows, columns };
 }
 
-/** The last 1-based row that holds any value. */
-function lastDataRow(values) {
-  return tabExtents(values).rows;
-}
-
 /**
  * The last data row a reference can actually read: its own column span, or the
  * whole tab when the range names no columns (`2:52`).
@@ -171,4 +166,4 @@ async function auditSpreadsheet({ token, spreadsheetId, fetchImpl, includeLocal 
   return { tabs: titles, scanned, findings };
 }
 
-module.exports = { auditSpreadsheet, classifyReference, lastDataRow, tabRange, tabExtents, extentFor };
+module.exports = { auditSpreadsheet, classifyReference, tabRange, tabExtents, extentFor };

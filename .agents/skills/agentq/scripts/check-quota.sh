@@ -64,7 +64,7 @@ check_model() {
 
   local path headroom used
   path=$(echo "$result" | jq -r '.path // "?"')
-  headroom=$(echo "$result" | jq -r '.headroom // "?"')
+  headroom=$(echo "$result" | jq -r '.headroom') # not `//`: it would turn false into the default
   used=$(echo "$result" | jq -r '.usedPercent // "?"')
 
   echo "Model: $model"
@@ -96,7 +96,7 @@ case "${1:-}" in
     done
     echo ""
     echo "Last updated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "Data source: $ROOT/data/quota.json"
+    echo "Data source: $(node -p 'require(process.argv[1]).defaultQuotaPath()' "$ROOT/src/lib/quota-refresh.js")"
     ;;
   *)
     if [ "$1" = "small" ] || [ "$1" = "medium" ] || [ "$1" = "big" ]; then

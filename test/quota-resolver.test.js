@@ -8,13 +8,15 @@
  */
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const test = require('node:test');
 
 const {
   CHEAP_MODEL,
   STRONG_MODEL,
+  ROI_CONFIG,
   quotaFixture,
   writeRoutingFixture,
 } = require('./helpers/routing-fixture.js');
@@ -34,6 +36,40 @@ function run(args, fixture, env = {}) {
     return { exitCode: error.status ?? 1, stdout: error.stdout || '', stderr: error.stderr || '' };
   }
 }
+
+const SKILL_SCRIPTS = path.join(__dirname, '..', '.agents', 'skills', 'agentq', 'scripts');
+
+function runSkill(script, args, fixture) {
+  // Only AGENTQ_HOME: the scripts must find their data in the home by themselves.
+  const env = { ...process.env, AGENTQ_HOME: fixture.home };
+  for (const name of ['AGENTQ_QUOTA', 'AGENTQ_ROI_OUTPUT', 'AGENTQ_ROI_CONFIG', 'AGENTQ_MODEL_THRESHOLD']) delete env[name];
+  return spawnSync('bash', [path.join(SKILL_SCRIPTS, script), ...args], { encoding: 'utf8', env, timeout: 30_000 });
+}
+
+test('skill resolve-model.sh reads the home, not the checkout', () => {
+  const result = runSkill('resolve-model.sh', ['medium'], writeRoutingFixture());
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), CHEAP_MODEL);
+});
+
+test('skill resolve-model.sh passes the routing error through', () => {
+  const fixture = writeRoutingFixture({ quota: { generatedAt: new Date().toISOString(), paths: {} } });
+  const result = runSkill('resolve-model.sh', ['medium'], fixture);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /capacity unknown/);
+});
+
+test('skill check-quota.sh tells saturated from unknown and names the home', () => {
+  const saturated = writeRoutingFixture({ quota: quotaFixture({ mistral: 95 }) });
+  assert.match(runSkill('check-quota.sh', ['check', CHEAP_MODEL], saturated).stdout, /Saturated \(used: 95%\)/);
+
+  const unknown = writeRoutingFixture({ quota: quotaFixture({ mistral: null }) });
+  assert.match(runSkill('check-quota.sh', ['check', CHEAP_MODEL], unknown).stdout, /Headroom unknown/);
+
+  const fixture = writeRoutingFixture();
+  assert.ok(runSkill('check-quota.sh', [], fixture).stdout.includes(`Data source: ${fixture.quotaPath}`));
+});
 
 test('plain --tier prints only the model id on stdout', () => {
   const fixture = writeRoutingFixture();
@@ -106,6 +142,14 @@ test('--check on a model outside the catalog reports unknown capacity and inelig
   assert.equal(checked.eligible, false);
   assert.equal(checked.headroom, null);
   assert.match(checked.reasons.join(' '), /not a runnable/);
+});
+
+test('--check attributes a non-runnable model to the path that would fund it', () => {
+  const fixture = writeRoutingFixture();
+  fs.writeFileSync(fixture.roiConfigPath, JSON.stringify({ ...ROI_CONFIG, providerPathMap: { mistral: 'mistral' } }));
+  const checked = JSON.parse(run(['--check', 'mistral/not-a-runnable', '--json'], fixture).stdout);
+  assert.equal(checked.path, 'mistral');
+  assert.equal(checked.eligible, false);
 });
 
 test('--check reports no percentage for a path nobody observed', () => {

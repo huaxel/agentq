@@ -11,7 +11,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const {
-  runNext, drain, buildModelRows, formatModelRow, formatJobBlock, summarizeCosts,
+  runNext, buildModelRows, formatModelRow, formatJobBlock, summarizeCosts,
 } = require('./agentq.js');
 const { SqliteSource } = require('../../queue/sources.js');
 const { getCatalog, getCapacity, recommend } = require('../../core/snapshot.js');
@@ -20,7 +20,7 @@ const { loadPathHealth } = require('../../queue/path-health.js');
 const { loadTrackRecords } = require('../../queue/track-records.js');
 const { DEFAULT_TIER, resolveAutoModel, summarizeRejections } = require('../../core/auto-model.js');
 const { isSqliteBusy } = require('../../queue/db-helpers.js');
-const { listRepos, listIssues, listPrs, listMilestones, groupIssuesByMilestone, DEFAULT_CLONE_ROOT } = require('../../runners/gh.js');
+const { listRepos, listIssues, listPrs, groupIssuesByMilestone, DEFAULT_CLONE_ROOT } = require('../../runners/gh.js');
 const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
@@ -176,11 +176,9 @@ async function chooseIssue(rl, nameWithOwner) {
   clearScreen();
   console.log(`open issues — ${nameWithOwner}\n`);
   console.log('  milestones');
-  let groupIdx = 0;
   groups.forEach((g, i) => {
     if (g.milestone) {
       console.log(`  ${i + 1}  ${g.milestone.title.padEnd(50)} ${g.issues.length} open`);
-      groupIdx = i;
     }
   });
   const unassigned = groups.find(g => !g.milestone);
