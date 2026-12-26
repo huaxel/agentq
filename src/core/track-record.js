@@ -32,7 +32,7 @@
  * `trackRecord` key in the ROI config.
  */
 
-const { modelKey } = require('../lib/model-key.js');
+const { modelKey } = require('@juanbenjumea/roi-tracker/lib/model-key.js');
 
 /** Tiers a review can be recorded at, easiest first. */
 const REVIEW_TIERS = Object.freeze(['small', 'medium', 'big']);

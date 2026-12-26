@@ -25,9 +25,9 @@ const { admit } = require('../core/admission.js');
 const {
   fetchTaskInput, readSpecFile, taskInputFromTask, taskSlug, validateTaskJob,
 } = require('../core/task-input.js');
-const { attributePath } = require('../lib/path-attribution.js');
+const { attributePath } = require('@juanbenjumea/roi-tracker/lib/path-attribution.js');
 const { loadConfigFor } = require('../lib/model-picker.js');
-const { homeDataPath } = require('../lib/home.js');
+const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 const { resolveAutoModel: resolveAutoModelFor, normalizeTier, storedTier } = require('../core/auto-model.js');
 const { loadPathHealth } = require('./path-health.js');
 const { loadTrackRecords } = require('./track-records.js');

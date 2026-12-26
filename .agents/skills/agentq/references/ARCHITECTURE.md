@@ -4,31 +4,33 @@ Repo orientation, the home directory contract, and the data-file map.
 
 ## Repo Orientation
 
-This repo contains two tightly coupled subsystems:
+Two repositories work together:
 
-1. **Subscription ROI tracker** — collects live model pricing, your actual usage, and benchmark scores into a self-contained HTML dashboard (`<home>/data/roi-dashboard.html`).
-2. **agentq / orchestrator** — a small autonomous-agent primitive that turns GitHub issues into sequential `pi` headless runs with durable logs, worktrees, and a quota-aware model picker.
+1. **Subscription ROI tracker** ([roi-tracker](https://github.com/huaxel/roi-tracker), installed as `@juanbenjumea/roi-tracker`) — collects live model pricing, your actual usage, and benchmark scores into a self-contained HTML dashboard (`<home>/data/roi-dashboard.html`).
+2. **agentq / orchestrator** (this repository, which depends on the first) — a small autonomous-agent primitive that turns GitHub issues into sequential `pi` headless runs with durable logs, worktrees, and a quota-aware model picker.
 
 ### Layout
 
 | Path | Purpose |
 |---|---|
-| `src/roi-tracker/` | Pipeline, scoring, rendering, and live-cost tracker |
+| `@juanbenjumea/roi-tracker/` | Pipeline, scoring, rendering, and live-cost tracker |
 | `src/core/` | Pure catalog, capacity, routing, admission and auto-model policy |
 | `src/queue/` | SQLite task store, queue sources, worker client, Jules sync |
 | `src/runners/` | Worktree prep, executors, result file, verification evidence |
 | `src/interfaces/cli/` | CLI, menu and formatting |
 | `src/interfaces/http/` | HTTP orchestrator server, routes and dashboard |
 | `src/interfaces/mcp/` | stdio MCP server and tools |
-| `src/lib/` | Shared helpers: model key normalization, config/validation, quota parsing, pi session scanner |
-| `config/defaults/` | Tracked method defaults: `roi.json` scoring weights and partitions, Claude job permissions |
-| `examples/home/config/` | Fictional setup that `agentq home init` copies |
+| `@juanbenjumea/roi-tracker/lib/` | Model key normalization, home/config/validation, prices, session scanners |
+| `src/lib/` | Quota resolution and refresh, live capacity, model picker, Google Sheets |
+| `@juanbenjumea/roi-tracker/config/defaults/` | Tracked method defaults: `roi.json` scoring weights and partitions |
+| `config/defaults/` | Claude job permissions |
+| `@juanbenjumea/roi-tracker/examples/home/config/` | Fictional setup that `agentq home init` copies |
 | `bin/` | Scripts for cron, tier updates, model resolution |
 | `docs/` | Architecture docs |
 
 ### Where your data lives
 
-`src/lib/home.js` is the single source of runtime paths. Everything personal
+`@juanbenjumea/roi-tracker/lib/home.js` is the single source of runtime paths. Everything personal
 lives outside the checkout, in the *home*, written `<home>` below:
 `$AGENTQ_HOME` if set, else `${XDG_CONFIG_HOME}/agentq`, else
 `~/.config/agentq`. Nothing falls back to the repository, so a fresh clone
@@ -42,7 +44,7 @@ cannot read someone else's data.
 | `<home>/data/` | Usage bundles, quota, prices, benchmark registry, snapshots, dashboard, CSVs, SQLite queue, worktrees |
 
 `agentq home init` creates `<home>/config` and `<home>/data` and seeds the
-config files from `examples/home/config/`. `agentq home` prints the resolved
+config files from `@juanbenjumea/roi-tracker/examples/home/config/`. `agentq home` prints the resolved
 home and which config files exist.
 
 ### Key stack
@@ -59,7 +61,7 @@ the checkout.
 
 | File | Purpose | Editable? |
 |---|---|---|
-| `<home>/config/roi.config.json` | Your setup: subscriptions, fees, paths, provider/agent mappings, model aliases, plus overrides of the `config/defaults/roi.json` weights | Yes — run tests + verify after |
+| `<home>/config/roi.config.json` | Your setup: subscriptions, fees, paths, provider/agent mappings, model aliases, plus overrides of the `@juanbenjumea/roi-tracker/config/defaults/roi.json` weights | Yes — run tests + verify after |
 | `<home>/config/runnables.json` | The model paths you can run | Yes |
 | `<home>/data/pricing.json` | Live list prices | No — generated |
 | `<home>/data/usage-by-model.json` | Aggregated usage from ccusage | No — generated |
@@ -68,9 +70,9 @@ the checkout.
 | `<home>/data/value-run.json` | Per-path value run | No — generated |
 | `<home>/data/benchmark-inputs.json` | Maintained benchmark registry | Yes — run tests + verify after scoring edits |
 | `<home>/data/roi-output.json` | Canonical pipeline output | No — generated |
-| `<home>/data/roi-dashboard.html` | Rendered dashboard (`npm run render`) | No — generated |
-| `<home>/data/ccagg-*.csv` | Model/path/daily exports (`npm run export-csv`) | No — generated |
+| `<home>/data/roi-dashboard.html` | Rendered dashboard (`npm run refresh`) | No — generated |
+| `<home>/data/ccagg-*.csv` | Model/path/daily exports (roi-tracker, `npm run export-csv`) | No — generated |
 | `<home>/data/orchestrator.sqlite` | Agentq queue: tasks, events, usage (shared with the orchestrator) | No — use the CLI |
 
-`npm run clean` lists the regenerable files among these and deletes them only
+In roi-tracker, `npm run clean` lists the regenerable files among these and deletes them only
 with `--yes`; the queue, usage bundles, quota and prices are never targets.

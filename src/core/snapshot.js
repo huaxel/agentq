@@ -26,13 +26,13 @@ const { pathGaps } = require('./path-gaps.js');
 const { recommend: rankAndRecommend } = require('./routing.js');
 const { trackRecordPolicy } = require('./track-record.js');
 const { mixIndex, parseCsv } = require('./token-mix.js');
-const { agentqHome, loadRoiConfig } = require('../lib/home.js');
-const { coverageProblems } = require('../lib/path-coverage.js');
-const { quotaPathId } = require('../lib/subscriptions.js');
+const { agentqHome, loadRoiConfig } = require('@juanbenjumea/roi-tracker/lib/home.js');
+const { coverageProblems } = require('@juanbenjumea/roi-tracker/lib/path-coverage.js');
+const { quotaPathId } = require('@juanbenjumea/roi-tracker/lib/subscriptions.js');
 
 /**
  * @typedef {object} SnapshotOptions
- * @property {string} [home] agentq home; defaults to AGENTQ_HOME (src/lib/home.js).
+ * @property {string} [home] agentq home; defaults to AGENTQ_HOME (@juanbenjumea/roi-tracker/lib/home.js).
  * @property {string} [quotaPath] Overrides AGENTQ_QUOTA and the home default.
  * @property {string} [roiOutputPath] Overrides AGENTQ_ROI_OUTPUT and the home default.
  * @property {string} [runnablesPath]
@@ -294,7 +294,7 @@ function loadAaEstimates({ roiModels, aaSnapshotPath, registryPath }) {
  * The keys are the ids `data/quota.json` is keyed by. The collector writes
  * `paths[config.providerPathMap[provider]]`, and a config path entry funds that
  * id through `sourcePath` when it declares one, its `id` otherwise — the shared
- * funding rule (src/lib/subscriptions.js `quotaPathId`). So the key is
+ * funding rule (@juanbenjumea/roi-tracker/lib/subscriptions.js `quotaPathId`). So the key is
  * `sourcePath ?? id`, not always `id`.
  *
  * Only entries that declare the key are listed; absent means `all`, which is
@@ -407,7 +407,7 @@ function loadRoiConfigFor(opts = {}) {
 
 /**
  * The thresholds that let a track record unlock an unscored model, read from
- * the effective config's `trackRecord` key (defaults in config/defaults/roi.json).
+ * the effective config's `trackRecord` key (defaults in @juanbenjumea/roi-tracker/config/defaults/roi.json).
  *
  * @param {SnapshotOptions} [opts]
  * @returns {{ minReviews: number, minLowerBound: number }}
@@ -445,9 +445,9 @@ function getPathGaps(opts = {}) {
  * Runnables whose configured path does not cover their model, as
  * `runnable <id>: path <path> does not cover <modelKey>` strings.
  *
- * Coverage is declared by `config.paths[].models` (src/lib/path-coverage.js).
+ * Coverage is declared by `config.paths[].models` (@juanbenjumea/roi-tracker/lib/path-coverage.js).
  * Routing would offer a model the subscription does not serve, so the CLI warns
- * on it; `npm run verify` fails on it. Core stays silent: the reporting is the
+ * on it; roi-tracker's `npm run verify` fails on it. Core stays silent: the reporting is the
  * interface's job, and a warning here would fire for every caller.
  *
  * @param {SnapshotOptions} [opts]

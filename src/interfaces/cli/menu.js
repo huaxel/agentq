@@ -21,7 +21,7 @@ const { loadTrackRecords } = require('../../queue/track-records.js');
 const { DEFAULT_TIER, resolveAutoModel, summarizeRejections } = require('../../core/auto-model.js');
 const { isSqliteBusy } = require('../../queue/db-helpers.js');
 const { listRepos, listIssues, listPrs, listMilestones, groupIssuesByMilestone, DEFAULT_CLONE_ROOT } = require('../../runners/gh.js');
-const { homeDataPath } = require('../../lib/home.js');
+const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
 // Local menu state (last repo, clone root) lives in AGENTQ_HOME, not the repo.

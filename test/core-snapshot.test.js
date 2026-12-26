@@ -166,7 +166,7 @@ test('getCapacity without a quota snapshot reports every runnable path unknown',
 
 /* ───── quotaWindows plumbing ───── */
 
-const TESTDATA_HOME = path.join(__dirname, '..', 'testdata', 'home');
+const TESTDATA_HOME = path.join(__dirname, '..', 'node_modules', '@juanbenjumea', 'roi-tracker', 'testdata', 'home');
 
 /** A copy of the synthetic fixture home, so a test can edit its config. */
 function copyTestdataHome() {
@@ -529,7 +529,7 @@ test('getPathGaps without a config reports nothing instead of throwing', () => {
 /* ───── one coherent read per decision (plan 021) ───── */
 
 /** The tracked method defaults, read by `loadRoiConfig` on every home lookup. */
-const ROI_DEFAULTS = path.join(__dirname, '..', 'config', 'defaults', 'roi.json');
+const ROI_DEFAULTS = path.join(__dirname, '..', 'node_modules', '@juanbenjumea', 'roi-tracker', 'config', 'defaults', 'roi.json');
 
 /**
  * Count `fs.readFileSync` calls per file while `fn` runs. The modules under

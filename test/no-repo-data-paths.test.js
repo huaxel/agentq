@@ -6,7 +6,7 @@
  *
  * The repository holds code, the method's defaults and examples. Everything
  * personal (subscriptions, path maps, usage, quota, prices, snapshots, the
- * queue) lives in AGENTQ_HOME (src/lib/home.js). This test keeps future code
+ * queue) lives in AGENTQ_HOME (@juanbenjumea/roi-tracker/lib/home.js). This test keeps future code
  * from coupling back to the repo: it resolves every literal `path.join(...)` /
  * `path.resolve(...)` call anchored at a repo-root constant and fails when the
  * result lands in `<repo>/data` or `<repo>/config`.
@@ -159,7 +159,7 @@ test('no source file builds a path into the checkout data/ or config/', () => {
       if (values.some((value) => value === null)) continue;
       const target = path.resolve(...values);
       if (isRepoDataOrConfig(target)) {
-        violations.push(`${path.relative(ROOT, file)}:${call.line} -> ${path.relative(ROOT, target)} (use src/lib/home.js)`);
+        violations.push(`${path.relative(ROOT, file)}:${call.line} -> ${path.relative(ROOT, target)} (use @juanbenjumea/roi-tracker/lib/home.js)`);
       }
     }
   }
@@ -194,11 +194,11 @@ test('git tracks no files under data/ or config except defaults', () => {
 test('the scanner resolves repo roots, including aliases', () => {
   const files = SCAN_DIRS.flatMap((dir) => walk(path.join(ROOT, dir)));
   assert.ok(files.length > 50, `expected to scan the source tree, saw ${files.length} files`);
-  const home = path.join(ROOT, 'src', 'lib', 'home.js');
+  const home = path.join(ROOT, 'src', 'lib', 'quota-refresh.js');
   assert.ok(pathCalls(home).length > 0);
   assert.equal(repoRoots(home).get('ROOT'), ROOT);
   // Sanity: the resolver flags a repo-anchored data path.
   assert.equal(isRepoDataOrConfig(path.join(ROOT, 'data', 'quota.json')), true);
-  assert.equal(isRepoDataOrConfig(path.join(ROOT, 'config', 'defaults', 'roi.json')), false);
+  assert.equal(isRepoDataOrConfig(path.join(ROOT, 'config', 'defaults', 'claude-job-settings.json')), false);
   assert.equal(isRepoDataOrConfig(path.join(ROOT, 'examples', 'home', 'config')), false);
 });

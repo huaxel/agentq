@@ -244,4 +244,4 @@ Two shapes are refused outright, because the API answers them with an opaque
 
 Formatting, merges, sorts, and conditional formats remain out of scope; anything
 beyond values and `copyPaste` belongs in Apps Script
-(`gscripts/model-catalogs.gs`) or the UI.
+(`@juanbenjumea/roi-tracker/gscripts/model-catalogs.gs`) or the UI.

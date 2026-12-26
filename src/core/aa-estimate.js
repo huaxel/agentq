@@ -25,7 +25,7 @@
  * Everything here is pure: no fs, no clock, no environment.
  */
 
-const { modelKey } = require('../lib/model-key.js');
+const { modelKey } = require('@juanbenjumea/roi-tracker/lib/model-key.js');
 
 /** Minimum exact pairs before a fit is trusted. */
 const MIN_PAIRS = 5;

@@ -28,7 +28,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { RESERVED_TASK_SOURCES, normalizeExecutionPolicy } = require('../../queue/db.js');
-const { canonicalQuotaPath } = require('../../lib/subscriptions.js');
+const { canonicalQuotaPath } = require('@juanbenjumea/roi-tracker/lib/subscriptions.js');
 const { pinTaskInput } = require('../../core/task-input.js');
 const { TIER_FLOORS } = require('../../core/routing.js');
 
@@ -503,7 +503,7 @@ function validateEnqueueInput(body, options = {}) {
   // keyed by — not the model's vendor. The CLI attributes a model to a path and
   // stores that; here an operator may pin one, but the value must be a quota
   // path this setup declares, and it is stored in its canonical spelling
-  // (`sourcePath ?? id`, src/lib/subscriptions.js). An empty string is the
+  // (`sourcePath ?? id`, @juanbenjumea/roi-tracker/lib/subscriptions.js). An empty string is the
   // long-standing "no provider" sentinel and is stored as NULL. Anything else —
   // a vendor name, a typo, a bucket from another machine's config — is refused:
   // stored as written it would become a lease bucket nothing funds, and the

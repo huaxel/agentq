@@ -58,7 +58,7 @@ function trackRecordStore() {
 }
 const { fetchTaskInputAsync } = require('../src/core/task-input.js');
 
-const { homeDataPath } = require('../src/lib/home.js');
+const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 
 const ROOT = path.join(__dirname, '..');
 // The queue lives in AGENTQ_HOME, never in the checkout.

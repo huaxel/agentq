@@ -11,7 +11,7 @@
  *
  * It lives in `src/lib` because it is IO, not policy, and because both the CLI
  * (interfaces/cli) and the MCP server (interfaces/mcp) may require lib. The
- * collector is invoked as a SUBPROCESS (`node …/src/roi-tracker/collect/quota.js`),
+ * collector is invoked as a SUBPROCESS (`node …/@juanbenjumea/roi-tracker/collect/quota.js`),
  * never imported, so this module has no compile-time dependency on the ROI
  * layer and the layering rules stay as they are.
  *
@@ -73,12 +73,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { homeDataPath } = require('./home.js');
+const { homeDataPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 
 const ROOT = path.join(__dirname, '..', '..');
 /** The shipped collector writes this path; a custom quota path is refused. */
 const defaultQuotaPath = () => homeDataPath('quota.json');
-const COLLECTOR_PATH = path.join(ROOT, 'src', 'roi-tracker', 'collect', 'quota.js');
+const COLLECTOR_PATH = require.resolve('@juanbenjumea/roi-tracker/collect/quota.js');
 
 /** Same freshness window as src/core/capacity.js. */
 const DEFAULT_MAX_AGE_MS = 6 * 3600 * 1000;

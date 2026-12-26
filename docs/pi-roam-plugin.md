@@ -60,7 +60,7 @@ The plugin resolves paths through AgentQ itself, so it cannot disagree with the
 CLI:
 
 - **Home** — `AGENTQ_HOME`, else `${XDG_CONFIG_HOME}/agentq`, else
-  `~/.config/agentq` (`src/lib/home.js`).
+  `~/.config/agentq` (`@juanbenjumea/roi-tracker/lib/home.js`).
 - **Queue database** — `AGENTQ_DB`, `AGENTQ_ORCHESTRATOR_DB`,
   `ORCHESTRATOR_DB`, then `<home>/data/orchestrator.sqlite`, matching the three
   entry points that name it differently.
@@ -68,7 +68,8 @@ CLI:
 
 The plugin needs the AgentQ checkout to require core. It looks for the checkout
 as the plugin folder's parent, so a plugin source that points at `roam-plugin/`
-in this repository works with no configuration. When the plugin has been copied
+in this repository works with no configuration. The checkout needs its own
+`npm ci`: core loads the ROI package through `node_modules`. When the plugin has been copied
 away from the checkout, point it at the checkout explicitly:
 
 ```sh
@@ -151,7 +152,7 @@ Two checks tie the plugin to the checkout it reads:
 - `npm run test:roam-plugin` runs the plugin's type check and both suites from
   the repository gate when `roam-plugin/node_modules` is installed, and prints a
   skip line when it is not, so a fresh clone needs no extra install to pass
-  `npm run ci`. `npm test` discovers `test/` and `gscripts/` only: the plugin
+  `npm run ci`. `npm test` discovers `test/` only: the plugin
   keeps its own test commands, and its `.tsx` page tests need Pi Roam's
   page-test entry that the root suite does not load.
 

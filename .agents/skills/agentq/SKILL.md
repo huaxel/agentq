@@ -28,7 +28,7 @@ the commands you run first and the rules that prevent real damage; the guides li
 
 ## Rules
 
-1. **Your data lives in the home, never the checkout.** `src/lib/home.js` resolves
+1. **Your data lives in the home, never the checkout.** `@juanbenjumea/roi-tracker/lib/home.js` resolves
    `$AGENTQ_HOME`, else `${XDG_CONFIG_HOME}/agentq`, else `~/.config/agentq`; nothing
    falls back to the repository. Config is `<home>/config/roi.config.json`; generated
    artifacts (`roi-dashboard.html`, CSVs, `pricing.json`, `roi-output.json`) live there
@@ -40,8 +40,8 @@ the commands you run first and the rules that prevent real damage; the guides li
    by local mode, orchestrator, dashboard and MCP server; the old JSONL log is imported
    once with `import-log`.
 4. **Never delete another host's `<home>/data/usage-imports/*.json`.** The pipeline sums
-   every bundle. Git sync is off by default — only `--sync-git`, `collect:sync` and
-   `refresh:sync` commit and push, inside the home.
+   every bundle. Git sync is off by default — only `--sync-git` and roi-tracker's
+   `:sync` scripts commit and push, inside the home.
 5. **Capacity facts come from `node bin/capacity.js`.** Shepherdr uses
    `shepherdr/profiles/*/profile.json`, not `subagents.agentOverrides`; do not treat the
    legacy update scripts as the capacity API.
@@ -61,8 +61,7 @@ npm run ci          # full gate; `just ci` is a thin alias
 ## References
 
 - [`references/ARCHITECTURE.md`](references/ARCHITECTURE.md) — repo layout, key stack, home directory contract, data-file map.
-- [`references/ROI-TRACKER.md`](references/ROI-TRACKER.md) — ROI commands, multi-machine usage, benchmark data, pi session cost attribution.
+- [roi-tracker](https://github.com/huaxel/roi-tracker) — ROI commands, multi-machine usage, benchmark data, session cost attribution, pipeline data flow. A separate repository.
 - [`references/MODEL-TIERS.md`](references/MODEL-TIERS.md) — tier routing, intelligence floors, quota data, role mapping, resolver key files.
 - [`references/WORKFLOW.md`](references/WORKFLOW.md) — queue commands and options, conventions, headless pi wrappers, orchestrator API, Jules dispatch.
-- [`references/PIPELINE-DATA.md`](references/PIPELINE-DATA.md) — end-to-end data flow from sources to dashboard.
-- `docs/agentq.md`, `docs/roi-tracker.md`, `docs/data-pipeline.md`, `docs/capacity.md` — narrative guides.
+- `docs/agentq.md`, `docs/capacity.md` — narrative guides.

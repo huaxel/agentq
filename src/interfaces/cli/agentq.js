@@ -48,7 +48,7 @@ const {
   formatQueueSummary,
 } = require('./format.js');
 
-const { agentqHome, homeConfigStatus, homeDataPath, initHome } = require('../../lib/home.js');
+const { agentqHome, homeConfigStatus, homeDataPath, initHome } = require('@juanbenjumea/roi-tracker/lib/home.js');
 
 // --db / AGENTQ_DB name the SQLite queue: the same file the orchestrator and
 // the MCP server use, so local CLI jobs, orchestrator tasks and the dashboard
@@ -738,7 +738,7 @@ async function commandPick(global, options) {
   const snapshotArgs = { quotaPath: options.quota, threshold: options.threshold };
   await refreshQuotaForAuto({ quota: options.quota, noQuotaRefresh: global.quotaRefresh === false });
   // A runnable on a path that does not declare its model is a setup mistake
-  // routing cannot repair. `npm run verify` fails on it; here it is a warning
+  // routing cannot repair. roi-tracker's `npm run verify` fails on it; here it is a warning
   // so a pick still returns the best decision it can.
   for (const issue of coverageIssues(snapshotArgs)) process.stderr.write(`coverage: ${issue}\n`);
   const decision = recommend({

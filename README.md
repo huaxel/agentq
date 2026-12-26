@@ -10,7 +10,8 @@ Agents can ask it directly over MCP (`bin/agentq-mcp.js`, see
 [docs/mcp.md](docs/mcp.md)): capacity, model rankings, recommendations, and the
 task queue, with write tools behind an explicit opt-in and human approval.
 
-The subscription ROI tracker is the data source behind it: it turns local
+The subscription ROI tracker is the data source behind it, and a separate
+repository ([roi-tracker](https://github.com/huaxel/roi-tracker), installed as `@juanbenjumea/roi-tracker`): it turns local
 usage, subscription fees, quota windows, pricing, and benchmark data into
 scores, a keep/review/cancel dashboard, and the quota snapshot routing reads.
 
@@ -38,8 +39,9 @@ Without `AGENTQ_HOME` the home is `${XDG_CONFIG_HOME:-~/.config}/agentq`.
 | `$AGENTQ_HOME/config/runnables.json` | the model paths you can actually run |
 | `$AGENTQ_HOME/config/execution-paths.json` | machine/harness inventory |
 | `$AGENTQ_HOME/data/` | usage, quota, prices, snapshots, CSVs, the dashboard and the SQLite queue |
-| `config/defaults/` | the method: score weights, tier thresholds, Claude job permissions |
-| `examples/home/config/` | fictional setup copied by `agentq home init` |
+| `@juanbenjumea/roi-tracker/config/defaults/` | the method: score weights, tier thresholds |
+| `config/defaults/` | Claude job permissions |
+| `@juanbenjumea/roi-tracker/examples/home/config/` | fictional setup copied by `agentq home init` |
 
 `agentq home init` never overwrites an existing file; pass `--force` to replace
 it with the example. Every runtime path can still be overridden explicitly
@@ -48,8 +50,7 @@ those overrides win over the home.
 
 [`.env.example`](.env.example) names the home and path variables with commented
 sample paths, and points at the rest. No Node entry point reads a `.env` file —
-export the name in your shell, or pass the equivalent flag. Docker Compose is
-the one consumer that interpolates a `.env` file, for `docker-compose.yml`.
+export the name in your shell, or pass the equivalent flag.
 
 ## Start here
 
@@ -81,35 +82,14 @@ npm run check
 ### Build the ROI dashboard
 
 ```bash
-# Collect this machine, fetch pricing/quota, score, and render.
-# This does NOT commit or push anything.
-npm run refresh -- --tokscale --daily
-
-xdg-open "${AGENTQ_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/agentq}/data/roi-dashboard.html"
-# or print the compact terminal roll-up
-npm run tracker
+npm run refresh -- --tokscale --daily   # collect, price, score, render; commits nothing
+npm run tracker                         # terminal roll-up
+npm run collect-quota                   # quota snapshot only
 ```
 
-Useful variants:
-
-```bash
-npm run refresh:quick                   # reuse recent local data
-npm run refresh -- --no-collect         # score/render only
-npm run refresh -- --help               # all options
-npm run export-csv                      # spreadsheet-friendly exports
-```
-
-For intentional multi-machine synchronization, review the generated bundle and
-opt in explicitly:
-
-```bash
-npm run refresh:sync -- --tokscale --daily
-# equivalent collector-only shortcut:
-npm run collect:sync
-```
-
-Git synchronization is **off by default**. Only `--sync-git`,
-`refresh:sync`, or `collect:sync` can commit and push a host bundle.
+These run the installed [roi-tracker](https://github.com/huaxel/roi-tracker) package. Clone that repository for
+everything else: CSV exports, multi-machine sync, benchmark data and the
+dashboard container. Both read the same `AGENTQ_HOME`.
 
 ### Run the agent queue
 
@@ -144,11 +124,9 @@ the orchestrator, and Jules execution.
 | --- | --- | --- |
 | Subscription keep/review/cancel roll-up | `npm run refresh` | `$AGENTQ_HOME/data/roi-dashboard.html` |
 | Compact terminal ROI view | `npm run tracker` | stdout |
-| Model/path/daily exports | `npm run export-csv` | `$AGENTQ_HOME/data/ccagg-*.csv` |
 | Quota-aware model choice | `npm run resolve-model -- --tier medium` | provider/model id |
 | Local autonomous issue queue | `npm run agentq` | `$AGENTQ_HOME/data/orchestrator.sqlite` + worktrees |
 | HTTP task orchestrator | `npm run orchestrator` | `http://127.0.0.1:8090` |
-| Dashboard viewer container | `docker compose up -d --build` | `http://127.0.0.1:8088` |
 
 ## How the pieces fit
 
@@ -161,14 +139,15 @@ pricing + benchmark inputs ────────┘          │
 
 | Path | Responsibility |
 | --- | --- |
-| `src/roi-tracker/` | collection, economics, scoring, rendering, serving |
+| `@juanbenjumea/roi-tracker/` | the ROI package: session scanners, collection, pricing, economics, scoring, dashboard |
 | `src/core/` | routing policy: catalog, capacity, routing, admission, AA estimates |
 | `src/queue/` | SQLite task store, local and HTTP queue sources |
 | `src/runners/` | worktrees, executors, result files, verification |
 | `src/interfaces/` | CLI and menu (`cli/`), HTTP orchestrator and dashboard (`http/`), MCP server (`mcp/`) |
-| `src/lib/` | model normalization, quota resolution, session scanners, shared helpers |
-| `config/defaults/` | the method: score weights, partition maps, tier thresholds, Claude job permissions |
-| `examples/home/config/` | fictional setup `agentq home init` copies |
+| `src/lib/` | quota resolution and refresh, live capacity, Google Sheets, model picker |
+| `@juanbenjumea/roi-tracker/config/defaults/` | the method: score weights, partition maps, tier thresholds |
+| `config/defaults/` | Claude job permissions |
+| `@juanbenjumea/roi-tracker/examples/home/config/` | fictional setup `agentq home init` copies |
 | `$AGENTQ_HOME/config/` | your setup: subscriptions, fees, provider mappings, aliases, runnables |
 | `$AGENTQ_HOME/data/` | benchmark registry, per-machine usage bundles, quota, prices, snapshots, queue |
 | `roam-plugin/` | read-only Pi Roam plugin (`local.agentq`): routing, capacity, queue and ROI inside Roam |
@@ -181,9 +160,9 @@ install from any `pi` on `PATH`.
 
 ## Documentation
 
-- [ROI tracker and data collection](docs/roi-tracker.md)
+- [ROI tracker and data collection](https://github.com/huaxel/roi-tracker/blob/main/docs/roi-tracker.md)
 - [agentq, orchestrator, and Jules](docs/agentq.md)
-- [Data pipeline design and source caveats](docs/data-pipeline.md)
+- [Data pipeline design and source caveats](https://github.com/huaxel/roi-tracker/blob/main/docs/data-pipeline.md)
 - [Knowledge factory: store, CLI, and gate](docs/knowledge-factory.md)
 - [Knowledge factory design rationale](docs/knowledge-factories-design.md)
 - [Pi Roam plugin: `local.agentq`](docs/pi-roam-plugin.md)
@@ -201,16 +180,17 @@ enforce, the Node requirement, and the verification commands.
 | Queue | `src/queue/` | SQLite task store shared by the CLI, orchestrator and MCP server |
 | Interfaces | `src/interfaces/mcp/`, `src/interfaces/cli/` (`bin/agentq.js`), `src/interfaces/http/` | MCP server, CLI/menu, HTTP orchestrator |
 | Runners | `src/runners/execute.js`, `pi-issue.sh`, `claude-issue.sh`, `pi-workflow.sh` | worktrees, executors (pi / Claude Code), verification |
-| Data sources | `src/roi-tracker/`, `src/lib/` scanners/collectors | usage, quota, pricing, scoring, dashboard |
+| Data sources | `@juanbenjumea/roi-tracker/` | usage, quota, pricing, scoring, dashboard |
 
 Dependencies only point down: `src/core/**` never imports the queue, runner,
-interface or ROI layers, interfaces never import each other, and the ROI
-tracker never reaches core (`test/layering.test.js` enforces it).
+or interface layers, and interfaces never import each other. AgentQ reaches the
+ROI package only through its `exports` (`test/layering.test.js`), and the ROI
+package never reaches AgentQ (its own `test/boundary.test.js`).
 `$AGENTQ_HOME/config/runnables.json` lists what can be dispatched; routing only
 considers a runnable whose subscription in `$AGENTQ_HOME/config/roi.config.json`
 is active and whose quota data is fresh.
 
-Tests use synthetic fixtures under `testdata/home/`; real configuration and
+Tests use synthetic fixtures under `@juanbenjumea/roi-tracker/testdata/home/`; real configuration and
 usage remain in `AGENTQ_HOME` and are not part of the repository.
 
 ## Development
@@ -227,12 +207,10 @@ CSVs, quota snapshots, SQLite databases, and queue logs are ignored.
 
 ## Safety boundaries
 
-- Keep the repository private unless usage bundles are removed from history.
+- This repository is public. Usage bundles, fees and quota stay in `AGENTQ_HOME`;
+  if you sync that home with git, keep its repository private.
 - Collection stays local unless `--sync-git` is explicit.
 - `agentq` treats issue bodies as executable, untrusted input.
-- The Docker viewer binds to loopback. Use `tailscale serve --bg 8088` rather
-  than exposing the unauthenticated read view directly.
-- Set `AUTH_TOKEN` for a non-local orchestrator and `REFRESH_TOKEN` for remote
-  dashboard mutations. Orchestrator CORS is off by default; if a separate web
+- Set `AUTH_TOKEN` for a non-local orchestrator. Orchestrator CORS is off by default; if a separate web
   origin must call it, list exact origins in `AGENTQ_CORS_ALLOWED_ORIGINS`
   (comma-separated).

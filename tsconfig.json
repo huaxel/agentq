@@ -10,6 +10,6 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.js", "test/**/*.js", "testdata/**/*.js"],
-  "exclude": ["node_modules"]
+  "include": ["src/**/*.js", "test/**/*.js"],
+  "exclude": ["**/node_modules"]
 }

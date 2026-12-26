@@ -44,7 +44,7 @@ const ROI = {
 
 // Subscriptions funding the two fixture paths, both active since 2026. `models`
 // is the path's coverage: every runnable above must sit on a path that
-// declares its modelKey, or `npm run verify` fails.
+// declares its modelKey, or roi-tracker's `npm run verify` fails.
 const ROI_CONFIG = {
   paths: [
     { id: 'mistral', type: 'Wallet', fee: 8.4, startDate: '20260101', models: ['deepseek-v4-1-flash'] },

@@ -194,7 +194,7 @@ and the routing reason names it `(AA list price)`.
 An estimate is never reported as `scored`, and it never replaces a real score.
 The fit is only used when it is credible (at least 5 exact pairs, `r >= 0.85`,
 positive slope); otherwise the catalog behaves exactly as before. See
-[roi-tracker.md](roi-tracker.md#intelligence-estimates-for-unscored-runnables)
+[roi-tracker.md](https://github.com/huaxel/roi-tracker/blob/main/docs/roi-tracker.md#intelligence-estimates-for-unscored-runnables)
 for the calibration and the exact-match identity rule.
 
 ### Path health

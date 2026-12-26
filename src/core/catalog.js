@@ -15,10 +15,10 @@
  */
 
 const fs = require('node:fs');
-const { modelKey } = require('../lib/model-key.js');
-const { aaListCost } = require('../lib/aa-pricing.js');
-const { pathPrice } = require('../lib/path-prices.js');
-const { activeSubscriptionNames, subscriptionStatus } = require('../lib/subscriptions.js');
+const { modelKey } = require('@juanbenjumea/roi-tracker/lib/model-key.js');
+const { aaListCost } = require('@juanbenjumea/roi-tracker/lib/aa-pricing.js');
+const { pathPrice } = require('@juanbenjumea/roi-tracker/lib/path-prices.js');
+const { activeSubscriptionNames, subscriptionStatus } = require('@juanbenjumea/roi-tracker/lib/subscriptions.js');
 const { mixFor } = require('./token-mix.js');
 const {
   ESTIMATE_SOURCE,
@@ -28,7 +28,7 @@ const {
   buildAaIndex,
   estimate,
 } = require('./aa-estimate.js');
-const { homeConfigPath } = require('../lib/home.js');
+const { homeConfigPath } = require('@juanbenjumea/roi-tracker/lib/home.js');
 
 const SCHEMA_VERSION = 1;
 
@@ -78,7 +78,7 @@ const defaultRunnablesFile = () => homeConfigPath('runnables.json');
  * @property {string|null} tier
  * @property {number|null} speed
  * @property {boolean} scored True only for a real ROI score (never for an estimate).
- * @property {import('../lib/subscriptions.js').SubscriptionStatus|null} subscription null when no subscription list was supplied
+ * @property {import('@juanbenjumea/roi-tracker/lib/subscriptions.js').SubscriptionStatus|null} subscription null when no subscription list was supplied
  * @property {string} pathName Name of the active subscription funding the quota path, else the path id.
  */
 

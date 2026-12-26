@@ -9,13 +9,13 @@
  * (see src/core/auto-model.js). Only config loading remains.
  *
  * With no explicit path the effective config is the method defaults merged with
- * the user's setup in AGENTQ_HOME (src/lib/home.js).
+ * the user's setup in AGENTQ_HOME (@juanbenjumea/roi-tracker/lib/home.js).
  */
 
 const path = require('node:path');
 
-const { loadRoiConfig } = require('./home.js');
-const { makeLoader } = require('./load.js');
+const { loadRoiConfig } = require('@juanbenjumea/roi-tracker/lib/home.js');
+const { makeLoader } = require('@juanbenjumea/roi-tracker/lib/load.js');
 
 /**
  * @param {string|null} [configPath] an explicit config file; null means

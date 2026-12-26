@@ -12,7 +12,7 @@
 const path = require('node:path');
 const { capacityFor } = require('../../core/capacity.js');
 const { recordCell, reviewsToUnlock } = require('../../core/track-record.js');
-const { formatCost: formatPrice, formatDollars } = require('../../lib/path-prices.js');
+const { formatCost: formatPrice, formatDollars } = require('@juanbenjumea/roi-tracker/lib/path-prices.js');
 
 /**
  * @param {import('../../core/capacity.js').CapacityEntry|undefined} entry

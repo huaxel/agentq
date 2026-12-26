@@ -30,7 +30,7 @@
  * exactly the number the ROI pipeline's `mtok` formula produces today.
  */
 
-const { modelKey } = require('../lib/model-key.js');
+const { modelKey } = require('@juanbenjumea/roi-tracker/lib/model-key.js');
 
 /** Below this many tokens a level is too thin to describe a mix. */
 const MIN_MIX_TOKENS = 1_000_000;
